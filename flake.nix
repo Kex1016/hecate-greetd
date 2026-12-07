@@ -1,6 +1,13 @@
 {
   description = "hecate-greetd: greetd greeter that is hecate's own lock screen";
 
+  # CakeOS's Attic cache, which this repository's CI pushes to (.github/workflows/ci.yml).
+  # Only asked for when building this flake directly; cakeos ignores it and brings its own.
+  nixConfig = {
+    extra-substituters = [ "https://attic.haiiro.moe/cakeos" ];
+    extra-trusted-public-keys = [ "cakeos:YT2vPHhA+R6JUREc4X8PYPgkzswRbCra2g/risqzCMI=" ];
+  };
+
   inputs = {
     # The compositor and the shell whose lock screen this is.
     hecate.url = "github:Kex1016/hecate";
