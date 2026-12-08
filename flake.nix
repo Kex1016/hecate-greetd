@@ -9,7 +9,7 @@
   };
 
   inputs = {
-    # The compositor and the shell whose lock screen this is.
+    # The compositor and the native shell whose lock screen this is (`hecate-shell greeter`).
     hecate.url = "github:Kex1016/hecate";
     nixpkgs.follows = "hecate/nixpkgs";
   };
@@ -33,9 +33,8 @@
         pkgs: system: rec {
           hecate-greetd = pkgs.callPackage ./nix/package.nix {
             hecate = hecate.packages.${system}.hecate;
-            hecate-shell = hecate.packages.${system}.hecate-shell.override {
-              extraPackages = [ hecate.packages.${system}.hecate ];
-            };
+            # The login screen is the native shell's `greeter`: no QuickShell, no Qt.
+            hecate-shell = hecate.packages.${system}.hecate-shell-native;
           };
           default = hecate-greetd;
         }

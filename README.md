@@ -1,16 +1,18 @@
 # hecate-greetd
 
 A [greetd](https://sr.ht/~kennylevinsen/greetd/) greeter for
-[hecate](https://github.com/Kex1016/hecate). The login screen is the haiiro greeter, a QuickShell
-entry point that runs inside hecate on the same animated blob background as the desktop.
+[hecate](https://github.com/Kex1016/hecate). The login screen is the native hecate shell's lock
+screen on greetd (`hecate-shell greeter`), running inside hecate on the same animated blob
+background as the desktop. No QuickShell, no Qt.
 
 - **Always the blobs.** The greeter draws no wallpaper and no colours of its own. hecate's
   blob background shows for every user, always moving. The NixOS module forces
   `background.blobs` on (and `splash` off), whatever `settings` says.
-- **One look for everyone.** The screen is built from the haiiro kit: the logo block with host,
-  distro and session, the clock, the `login:` window with the user row, the prompt, session
-  chips, key hints, the status line and sleep / reboot / shutdown. Nothing of the selected
-  user's look is read: no wallpaper, colours or shell config.
+- **One look for everyone.** The screen is the lock screen's: the clock, the `login: host`
+  window with the user chips, the prompt, the session chips and key hints, the failure window,
+  and a strip with the keyboard layout, the battery and sleep / reboot / shutdown (no password
+  needed: nobody is logged in). Nothing of the selected user's look is read: no wallpaper,
+  colours or shell config.
 - **The selected user's monitors and input.** Their hecate `outputs` (mode, refresh rate,
   scale, orientation, position, VRR), keyboard, input and cursor settings are merged into the
   greeter's compositor config the moment they are picked. hecate hot-plugs them, so a monitor
@@ -25,11 +27,22 @@ greetd ── hecate-greetd session            (as the `greeter` user)
             └─ hecate --config $XDG_RUNTIME_DIR/hecate-greetd/config.json
                  include = [ <greeter config from Nix>, "user.json" ]   ← selected user's
                  └─ autostart: hecate-greetd ui                          outputs/keyboard/...
-                      └─ qs -p …/shell/greeter.qml
+                      │  holds greetd's socket (GREETD_SOCK)
+                      └─ hecate-shell greeter     the screen, on the session lock
+                           ↕ a socket pair (fd 3): the screen says what the user did,
+                             the supervisor makes the greetd requests and says what greetd
+                             answered
                            another user picked: apply their layout, reload hecate
-                           greetd accepted a session: remember the login, then
+                           greetd started the session: remember the login, then
                            `hecate msg exit` while the blobs are still on screen
 ```
+
+The screen never talks to greetd. The supervisor makes every request itself and reads its
+response before the next one goes out (greetd answers each request once, in order), so the
+`success` of a cancel can never be taken for a new session's. Each conversation has an id, and
+anything for an id that isn't the one in flight is dropped on both sides: a late answer can't
+reach the next user's session. The supervisor keeps the greetd connection when the screen
+crashes; it cancels the session the screen left open and starts the screen again.
 
 The greeter can't read home directories, so the user's shell shares what it needs:
 `hecate-greetd sync` (run by the shell at startup and after any relevant change) copies the
@@ -45,8 +58,8 @@ it exits.
 
 ### The blobs carry over the login
 
-- **Login.** When greetd accepts the session, the UI pixelates out so only the blobs are on
-  screen. The greeter's hecate then exits and writes its blob simulations to
+- **Login.** When greetd has authenticated the user, the screen pixelates out and lifts its
+  veil so only the blobs are on screen, then asks for the session. The greeter's hecate then exits and writes its blob simulations to
   `/run/hecate-greetd/blobs.json` (`background.blobs.save`). The session's hecate resumes from
   that file (`background.blobs.resume`), so its first frame is the next blob frame.
 - **Logout.** A session whose hecate saves its blobs to
@@ -81,16 +94,15 @@ so `services.hecate-greetd.hideConsole` (on by default) keeps the console off tt
 
 Two behaviours worth knowing:
 
-- An account without a password is not logged in by being selected. greetd reports it ready at
-  once, and the greeter waits at `press enter`. A notice from PAM (a fingerprint reader) or an
-  answered prompt counts as the user's part.
-- After a cancel (switching user) the greeter waits 300 ms before the next session. greetd's
-  answers don't say which request they answer, so without the wait a switch could log the new
-  user in with no password. QuickShell logs `Received unexpected greetd response success` after
-  each cancel; that line is harmless.
+- An account without a password is not logged in by being selected: nothing is asked of greetd
+  until Enter, as on the lock screen. Enter opens the conversation with what was typed, which
+  answers the first secret prompt. A fingerprint reader in greetd's PAM stack therefore starts
+  on Enter too.
+- Tab and Shift+Tab pick the user, Ctrl+S and Ctrl+Shift+S the session; the chips take a
+  click. Switching user cancels the conversation in flight.
 
-If the greeter fails to start three times in a row (a broken config, a missing Qt module), a
-minimal fallback greeter with no shell code takes over.
+If the screen fails to start three times in a row, it is started again drawing on the CPU
+(`ICED_BACKEND=tiny-skia`), for a GPU or driver that won't come up.
 
 ## NixOS
 
@@ -115,11 +127,11 @@ Options (`services.hecate-greetd.*`):
 | `defaultUser` | first user | selected on the first start; after that the last to log in |
 | `defaultSession` | `services.displayManager.defaultSession` | else `hecate` |
 | `settings` | `{ }` | hecate config for the greeter's compositor, under each user's outputs, keyboard, input and cursor. The background is not set here: it is always the blobs |
-| `shellSettings` | `{ }` | settings of the bundled shell for the login screen, e.g. `{ time.format = "h:mm AP"; }`. Nothing of a user's is read |
+| `shellSettings` | `{ }` | settings of the shell for the login screen, e.g. `{ time.format = "h:mm AP"; }`. Nothing of a user's is read |
 | `fonts` | the haiiro set from the hecate flake | installed system-wide with their fontconfig file, so the fallback order holds for every program. IBM VGA 8x16, Jacquard 24, GNU Unifont as fallback |
 | `hideConsole` | `true` | keeps the text console off tty1 (see above) |
 | `extraPackages` | `[ ]` | packages the login screen needs, installed system-wide. Add the cursor theme your `settings.cursor` names |
-| `hecatePackage`, `shellPackage` | `programs.hecate.package`, the flake's shell | |
+| `hecatePackage`, `shellPackage` | `programs.hecate.package`, the flake's `hecate-shell-native` | |
 
 Give the greeter the haiiro pixel cursor before anyone has synced:
 
@@ -149,8 +161,10 @@ hecate-greetd users | sessions   what the login screen offers, as JSON
 
 ## Development
 
-`cargo test` for the Rust side. `nix build .#hecate-greetd --override-input hecate
-path:../hecate` builds against a local hecate checkout, and `hecate-greetd preview` (from a
-hecate session with the shell) shows the greeter without logging out.
+`cargo test` runs the supervisor's tests, the login against a fake greetd among them; the
+screen's are in hecate (`crates/hecate-shell/src/panels/lock/greeter`). `nix build
+.#hecate-greetd --override-input hecate path:../hecate` builds against a local hecate
+checkout, and `hecate-greetd preview` (from a hecate session) shows the greeter without logging
+out: any answer "logs in", and Escape closes it.
 
 License: GPL-3.0-or-later, like hecate and the shell it runs.

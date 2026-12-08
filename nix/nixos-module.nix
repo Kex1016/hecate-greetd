@@ -12,8 +12,6 @@ let
   dm = config.services.displayManager;
 
   hecatePackage = cfg.hecatePackage;
-  # The shell's `qs` with hecate on PATH, like the Home Manager module's finalPackage.
-  shellPackage = cfg.shellPackage.override { extraPackages = [ hecatePackage ]; };
 
   users =
     if cfg.users != null then
@@ -47,14 +45,14 @@ let
         xwayland.enable = false;
         general.background_color = "#191724";
         blur.enable = false;
-        # The login screen pixelates its own parts in and out; its surface is just there.
+        # The login screen is on the session lock, which hecate draws without animating. When
+        # hecate refuses the lock it is an overlay instead; that pixelates its own parts too.
         layer_rules = [
           {
-            match.namespace = "^hecate-greetd$";
+            match.namespace = "^hecate-shell:greeter$";
             animation = "none";
           }
         ];
-        environment.QT_QPA_PLATFORM = "wayland";
       } cfg.settings)
       {
         background.blobs = {
@@ -110,8 +108,8 @@ in
 {
   options.services.hecate-greetd = {
     enable = lib.mkEnableOption ''
-      hecate-greetd, a greetd greeter built from the hecate shell's parts, over hecate's blob
-      background. It looks the same for everyone and takes the monitor layout and keyboard
+      hecate-greetd, a greetd greeter that is the native hecate shell's lock screen
+      (`hecate-shell greeter`), over hecate's blob background. It looks the same for everyone and takes the monitor layout and keyboard
       layout of the user logging in, as shared by their shell (Settings → hecate-greetd)
     '';
 
@@ -119,7 +117,7 @@ in
       type = lib.types.package;
       default = self.packages.${system}.hecate-greetd.override {
         hecate = hecatePackage;
-        hecate-shell = shellPackage;
+        hecate-shell = cfg.shellPackage;
       };
       defaultText = lib.literalExpression "hecate-greetd built against hecatePackage and shellPackage";
       description = "The hecate-greetd package.";
@@ -138,11 +136,12 @@ in
 
     shellPackage = lib.mkOption {
       type = lib.types.package;
-      default = hecate.packages.${system}.hecate-shell;
-      defaultText = lib.literalExpression "inputs.hecate.packages.\${system}.hecate-shell";
+      default = hecate.packages.${system}.hecate-shell-native;
+      defaultText = lib.literalExpression "inputs.hecate.packages.\${system}.hecate-shell-native";
       description = ''
-        The shell whose parts the login screen is built from. Use the same one your users run,
-        so both look the same.
+        The native shell (its `hecate-shell` binary) whose `greeter` command is the login
+        screen: the lock screen's look on greetd. Use the same hecate your users run, so both
+        look the same. No QuickShell or Qt is needed.
       '';
     };
 
@@ -191,8 +190,8 @@ in
       default = { };
       example = lib.literalExpression ''{ time.format = "h:mm AP"; }'';
       description = ''
-        Settings of the bundled shell for the login screen, as in a user's
-        `~/.config/illogical-impulse/config.json`. The login screen is the same for every
+        Settings of the shell for the login screen, as in a user's
+        `~/.config/illogical-impulse/config.json` (the native shell reads the same file). The login screen is the same for every
         user, so nothing of theirs is read: what it shows (the clock's format, say) is set
         here.
       '';
