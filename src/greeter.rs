@@ -3,23 +3,35 @@
 //! greetd runs `hecate-greetd session` as the `greeter` user. That starts hecate with a
 //! generated config: the system's greeter config (from Nix) plus `user.json`, the keyboard and
 //! monitor layout of whoever is selected. hecate draws the background itself, its blobs, and
-//! autostarts `hecate-greetd ui`, which runs the login screen (QuickShell, `greeter.qml`) on
-//! top and gives hecate another user's layout when one is picked. When greetd has a session
-//! to start the UI writes `launched.json` and the supervisor tells hecate to exit, with nothing
-//! but the blobs on screen: hecate leaves that frame up and writes down where its blobs were
+//! autostarts `hecate-greetd ui`, the supervisor. The supervisor holds greetd's socket and runs
+//! the login screen, the native shell's `hecate-shell greeter` (the lock screen's look), over a
+//! socket pair ([`crate::link`]): the screen says what the user did, the supervisor makes the
+//! greetd requests, strictly one at a time ([`crate::login`]), and gives hecate another user's
+//! layout when one is picked.
+//!
+//! At a login the screen pixelates out until only the blobs are left and asks for the session;
+//! once greetd has started it the supervisor writes `launched.json`, remembers the login and
+//! tells hecate to exit: hecate leaves that frame up and writes down where its blobs were
 //! (`background.blobs.save`), and the session's hecate carries on from there with its first
-//! frame. The UI goes with the compositor.
+//! frame. The screen never quits by itself: it goes with the compositor.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::export;
+use crate::greetd::{self, Greetd};
+use crate::link::{self, Choices, Down, Heard, SessionChoice, Up, UserChoice};
+use crate::login::{Login, Out};
 use crate::sessions::{self, User};
 use crate::sys;
 
@@ -27,10 +39,7 @@ unsafe extern "C" {
     fn umask(mask: u32) -> u32;
 }
 
-fn log(msg: impl AsRef<str>) {
-    eprintln!("hecate-greetd: {}", msg.as_ref());
-    sys::journal(msg.as_ref());
-}
+use crate::log;
 
 /// Where the UI and the supervisor talk (users, sessions, the choice, the result), and the
 /// users' home copies. Not the runtime dir itself: hecate reloads its config on any JSON
@@ -68,18 +77,12 @@ fn save_state(state: &Value) {
 }
 
 /// Remember the login's choice for next time, and that a session ran this boot.
-fn remember_login(state: &mut Value, ui: &Path) {
-    if let Some(result) = sys::read_json_limited(&ui.join("result.json"), 1 << 16)
-        && let Some(u) = result["user"].as_str()
-    {
-        state["last_user"] = json!(u);
-        if let Some(s) = result["session"].as_str() {
-            if !state["sessions"].is_object() {
-                state["sessions"] = json!({});
-            }
-            state["sessions"][u] = json!(s);
-        }
+fn remember_login(state: &mut Value, user: &str, session: &str) {
+    state["last_user"] = json!(user);
+    if !state["sessions"].is_object() {
+        state["sessions"] = json!({});
     }
+    state["sessions"][user] = json!(session);
     if let Some(boot) = boot_id() {
         state["session_boot_id"] = json!(boot);
     }
@@ -276,18 +279,20 @@ pub fn session(extra_args: &[String]) -> io::Result<()> {
 }
 
 struct UiRun<'a> {
-    qml: &'a str,
+    /// The native shell, run as `<shell> greeter`.
+    shell: &'a str,
     runtime: &'a Path,
-    user: Option<String>,
     preview: bool,
+    /// Draw on the CPU (tiny-skia): after the screen kept failing, a GPU or driver problem is
+    /// the likely cause.
+    software: bool,
 }
 
-/// What the UI tells its supervisor while it runs.
-enum UiEvent<'a> {
-    /// Another user is selected (`request.json`).
-    Selected(&'a str),
-    /// greetd has accepted the session (`launched.json`).
-    Launched,
+/// How a run of the login screen ended.
+struct UiEnd {
+    status: io::Result<ExitStatus>,
+    /// greetd started this user's session.
+    launched: Option<(String, String)>,
 }
 
 /// The shell's home for the login screen: the same for every user, so nothing of theirs is in
@@ -297,95 +302,123 @@ fn prepare_home(runtime: &Path) -> io::Result<PathBuf> {
     let home = runtime.join("home");
     let config_dir = home.join(".config/illogical-impulse");
     fs::create_dir_all(&config_dir)?;
-    // The shell only reads its config once it exists.
     let settings = std::env::var_os("HECATE_GREETD_SHELL_CONFIG")
         .and_then(|path| sys::read_json_limited(Path::new(&path), 1 << 20))
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     sys::write_json(&config_dir.join("config.json"), &settings, 0o600)?;
-    for d in [
-        ".local/state/quickshell/user/generated",
-        ".cache",
-        ".local/share",
-    ] {
+    for d in [".local/state", ".cache", ".local/share"] {
         fs::create_dir_all(home.join(d))?;
     }
     Ok(home)
 }
 
-/// The user `request.json` asks for, once per write of it.
-struct Requests {
-    path: PathBuf,
-    seen: Option<(std::time::SystemTime, u64)>,
-}
-
-impl Requests {
-    fn poll(&mut self) -> Option<String> {
-        let meta = fs::symlink_metadata(&self.path).ok()?;
-        let stamp = (meta.modified().ok()?, meta.len());
-        if self.seen == Some(stamp) {
-            return None;
-        }
-        // Half written: the next poll reads it again.
-        let request = sys::read_json_limited(&self.path, 1 << 16)?;
-        self.seen = Some(stamp);
-        request["user"].as_str().map(String::from)
-    }
-}
-
-/// Run the UI once. `on_event` hears of another user being selected and, once, of greetd
-/// having accepted the session, while the UI still runs.
-fn run_ui(run: &UiRun, mut on_event: impl FnMut(UiEvent)) -> io::Result<ExitStatus> {
+/// Start `<shell> greeter` with its end of the link as fd [`link::CHILD_FD`].
+fn spawn_ui(run: &UiRun) -> io::Result<(Child, UnixStream)> {
     let home = prepare_home(run.runtime)?;
-    for stale in ["request.json", "result.json", "launched.json"] {
-        let _ = fs::remove_file(run.runtime.join(stale));
-    }
-
-    let mut cmd = Command::new(sys::qs_bin());
-    cmd.arg("-p").arg(run.qml);
+    let _ = fs::remove_file(run.runtime.join("launched.json"));
+    let (ours, theirs) = UnixStream::pair()?;
+    let mut cmd = Command::new(run.shell);
+    cmd.arg("greeter");
     cmd.env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_STATE_HOME", home.join(".local/state"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("HECATE_GREETD_RUNTIME", run.runtime)
-        .env("HECATE_GREETD_USER", run.user.as_deref().unwrap_or(""))
-        .env("QT_QPA_PLATFORM", "wayland");
+        .env(link::FD_ENV, link::CHILD_FD.to_string())
+        // Nothing but the greeter's own config and panel.
+        .env_remove("HECATE_SHELL_CONFIG")
+        .env_remove("HECATE_SHELL_PANELS")
+        .env_remove("HECATE_SHELL_SOCKET");
     if run.preview {
         cmd.env("HECATE_GREETD_PREVIEW", "1");
     } else {
         cmd.env_remove("HECATE_GREETD_PREVIEW");
     }
+    if run.software {
+        cmd.env("ICED_BACKEND", "tiny-skia");
+    }
     // Its own process group, so nothing it started outlives it.
     cmd.process_group(0);
-    // SAFETY: the hook only calls prctl, which is async-signal-safe.
+    let fd = theirs.as_raw_fd();
+    // SAFETY: the hook only calls prctl, dup2 and fcntl, which are async-signal-safe.
     unsafe {
-        cmd.pre_exec(sys::die_with_parent);
+        cmd.pre_exec(move || {
+            sys::die_with_parent()?;
+            sys::hand_fd(fd, link::CHILD_FD)
+        });
     }
-    let mut child = cmd.spawn()?;
+    let child = cmd.spawn()?;
+    drop(theirs);
+    Ok((child, ours))
+}
+
+/// Run the login screen once: give it `choices`, do the greetd requests it asks for through
+/// `login`, and say what greetd answered. `on_select` hears of another user being picked and
+/// `on_launch`, once, of greetd having started a session, while the screen still runs: the
+/// screen never quits for a login, hecate exiting takes it down.
+fn run_ui<G: Greetd>(
+    run: &UiRun,
+    login: &mut Login<G>,
+    choices: Choices,
+    sessions: &[sessions::Session],
+    mut on_select: impl FnMut(&str),
+    mut on_launch: impl FnMut(&str, &str),
+) -> io::Result<UiEnd> {
+    let (mut child, mut stream) = spawn_ui(run)?;
     let pgid = child.id();
-    let launched = run.runtime.join("launched.json");
-    let mut requests = Requests {
-        path: run.runtime.join("request.json"),
-        seen: None,
-    };
-    let mut seen_launch = false;
+    let (tx, rx) = mpsc::channel();
+    let reader = stream.try_clone()?;
+    std::thread::spawn(move || link::read(reader, tx));
+    if let Err(e) = link::send(&mut stream, &Down::Choices(choices)) {
+        log(format!("the login screen didn't take its choices: {e}"));
+    }
+    let mut launched: Option<((String, String), Instant)> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {}
             Err(e) => break Err(e),
         }
-        if !seen_launch {
-            if let Some(user) = requests.poll() {
-                on_event(UiEvent::Selected(&user));
-            }
-            if launched.is_file() {
-                seen_launch = true;
-                on_event(UiEvent::Launched);
-            }
+        if let Some((_, at)) = &launched
+            && at.elapsed() > HANDOVER_GRACE
+        {
+            // hecate was told to exit and the screen is still here: it has no reason to stay.
+            sys::kill_group(pgid, sys::SIGTERM);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(Heard::Up(up)) => {
+                if let Up::Select { user } = &up {
+                    on_select(user);
+                    continue;
+                }
+                for out in login.handle(up, sessions) {
+                    match out {
+                        Out::Say(down) => {
+                            if let Err(e) = link::send(&mut stream, &down) {
+                                log(format!("telling the login screen: {e}"));
+                            }
+                        }
+                        Out::Launched { user, session } => {
+                            on_launch(&user, &session);
+                            if run.preview {
+                                sys::kill_group(pgid, sys::SIGTERM);
+                            }
+                            launched = Some(((user, session), Instant::now()));
+                        }
+                    }
+                }
+            }
+            Ok(Heard::Closed) => {
+                if launched.is_none() {
+                    // It let go of the link: it can't log anyone in any more.
+                    log("the login screen closed its link");
+                    sys::kill_group(pgid, sys::SIGTERM);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(10)),
+        }
     };
     // Whatever it started goes with it, but the handover to the session doesn't wait on
     // stragglers that aren't there.
@@ -395,20 +428,42 @@ fn run_ui(run: &UiRun, mut on_event: impl FnMut(UiEvent)) -> io::Result<ExitStat
         std::thread::sleep(Duration::from_millis(5));
     }
     sys::kill_group(pgid, sys::SIGKILL);
-    status
+    Ok(UiEnd {
+        status,
+        launched: launched.map(|(l, _)| l),
+    })
 }
 
-fn write_choices(runtime: &Path, users: &[User], sessions: &[sessions::Session]) -> io::Result<()> {
-    sys::write_json(
-        &runtime.join("users.json"),
-        &serde_json::to_value(users)?,
-        0o600,
-    )?;
-    sys::write_json(
-        &runtime.join("sessions.json"),
-        &serde_json::to_value(sessions)?,
-        0o600,
-    )
+/// How long the screen may outlive a login before it is stopped (hecate takes it down at
+/// once; greetd SIGTERMs the greeter 5 s after the session started).
+const HANDOVER_GRACE: Duration = Duration::from_secs(3);
+
+fn choices(
+    users: &[User],
+    sessions: &[sessions::Session],
+    user: Option<&str>,
+    session: Option<&str>,
+    last: BTreeMap<String, String>,
+) -> Choices {
+    Choices {
+        users: users
+            .iter()
+            .map(|u| UserChoice {
+                name: u.name.clone(),
+                display_name: u.display_name.clone(),
+            })
+            .collect(),
+        sessions: sessions
+            .iter()
+            .map(|s| SessionChoice {
+                id: s.id.clone(),
+                name: s.name.clone(),
+            })
+            .collect(),
+        user: user.map(String::from),
+        session: session.map(String::from),
+        last_sessions: last,
+    }
 }
 
 /// `hecate msg <args>` to the hecate this runs in.
@@ -422,16 +477,15 @@ fn hecate_msg(args: &[&str]) {
         .status();
 }
 
-/// `hecate-greetd ui`: run inside the greeter's hecate.
+/// `hecate-greetd ui`: run inside the greeter's hecate. Holds greetd's socket for as long as
+/// the greeter runs, so a login screen that crashes and is started again finds its greetd
+/// connection as it was (its open session cancelled).
 pub fn ui() -> io::Result<()> {
     let runtime = runtime()?;
     let ui = ui_dir(&runtime)?;
-    let qml = sys::env_or("HECATE_GREETD_QML", "");
-    let fallback = sys::env_or("HECATE_GREETD_FALLBACK_QML", "");
-    if qml.is_empty() {
-        return Err(io::Error::other("HECATE_GREETD_QML is not set"));
-    }
+    let shell = sys::shell_bin();
     let in_compositor = std::env::var_os("HECATE_SOCKET").is_some();
+    let mut login = Login::new(greetd::Client::from_env()?);
 
     let mut state = load_state();
     let mut failures = 0u32;
@@ -439,7 +493,6 @@ pub fn ui() -> io::Result<()> {
     loop {
         let users = sessions::users();
         let sessions = sessions::sessions();
-        write_choices(&ui, &users, &sessions)?;
         if user
             .as_ref()
             .is_none_or(|u| !users.iter().any(|x| &x.name == u))
@@ -449,80 +502,83 @@ pub fn ui() -> io::Result<()> {
         let session = user
             .as_deref()
             .and_then(|u| pick_session(&sessions, u, &state));
-        // What each user logged into last, for when the UI switches to them.
-        let last: serde_json::Map<String, Value> = users
+        // What each user logged into last, for when the screen switches to them.
+        let last: BTreeMap<String, String> = users
             .iter()
-            .filter_map(|u| {
-                Some((
-                    u.name.clone(),
-                    json!(pick_session(&sessions, &u.name, &state)?),
-                ))
-            })
+            .filter_map(|u| Some((u.name.clone(), pick_session(&sessions, &u.name, &state)?)))
             .collect();
-        sys::write_json(
-            &ui.join("selection.json"),
-            &json!({ "user": user, "session": session, "sessions": last }),
-            0o600,
-        )?;
 
         if write_user_compositor(&runtime, user.as_deref()) && in_compositor {
-            // Apply the layout before the UI maps its surfaces.
+            // Apply the layout before the screen maps its surfaces.
             hecate_msg(&["reload"]);
         }
 
-        let use_fallback = failures >= 3 && !fallback.is_empty();
+        let software = failures >= 3;
+        if software {
+            log("the login screen keeps failing: drawing it on the CPU");
+        }
         let started = Instant::now();
-        let status = run_ui(
+        let choices = choices(&users, &sessions, user.as_deref(), session.as_deref(), last);
+        let end = run_ui(
             &UiRun {
-                qml: if use_fallback { &fallback } else { &qml },
+                shell: &shell,
                 runtime: &ui,
-                user: user.clone(),
                 preview: false,
+                software,
             },
-            |event| match event {
-                UiEvent::Selected(name) => {
-                    if user.as_deref() == Some(name) || !users.iter().any(|u| u.name == name) {
-                        return;
-                    }
-                    // Their keyboard and monitors, while the UI stays up.
-                    user = Some(name.to_string());
-                    if write_user_compositor(&runtime, Some(name)) && in_compositor {
-                        hecate_msg(&["reload"]);
-                    }
+            &mut login,
+            choices,
+            &sessions,
+            |name| {
+                if user.as_deref() == Some(name) || !users.iter().any(|u| u.name == name) {
+                    return;
                 }
-                UiEvent::Launched => {
-                    // greetd has the session and starts it once hecate is gone. Remember the
-                    // login first: this process goes down with hecate too, or soon after.
-                    remember_login(&mut state, &ui);
-                    log(format!(
-                        "logging in after {:.1} s, telling hecate to exit",
-                        started.elapsed().as_secs_f64()
-                    ));
-                    if in_compositor {
-                        hecate_msg(&["exit"]);
-                    }
+                // Their keyboard and monitors, while the screen stays up.
+                user = Some(name.to_string());
+                if write_user_compositor(&runtime, Some(name)) && in_compositor {
+                    hecate_msg(&["reload"]);
+                }
+            },
+            |who, what| {
+                // greetd has the session and starts it once hecate is gone. Remember the
+                // login first: this process goes down with hecate too, or soon after.
+                remember_login(&mut state, who, what);
+                let _ = sys::write_json(
+                    &ui.join("launched.json"),
+                    &json!({ "user": who, "session": what }),
+                    0o600,
+                );
+                log(format!(
+                    "logging in after {:.1} s, telling hecate to exit",
+                    started.elapsed().as_secs_f64()
+                ));
+                if in_compositor {
+                    hecate_msg(&["exit"]);
                 }
             },
         );
+        let (status, launched) = match end {
+            Ok(end) => (end.status, end.launched.is_some()),
+            Err(e) => (Err(e), false),
+        };
         let code = status.as_ref().ok().and_then(ExitStatus::code);
-        // A login: the UI went down with hecate (any status), or exited 0 itself.
-        let launched = ui.join("launched.json").is_file();
+        // A login: greetd took the session (any exit status after that).
+        let launched = launched || login.launched() || ui.join("launched.json").is_file();
         log(format!(
             "the login screen ended ({code:?}, launched: {launched}) after {:.1} s",
             started.elapsed().as_secs_f64()
         ));
-        if code == Some(0) || launched {
-            remember_login(&mut state, &ui);
+        if launched {
             break;
         }
+        // Its conversation went with it.
+        login.reset();
         if in_compositor && !compositor_alive() {
-            // Gone under us (it exits on the UI's request at login, but then
-            // `launched.json` says so): nothing left to show anything on.
             log("the compositor is gone, stopping");
             return Ok(());
         }
         log(format!(
-            "the login screen exited ({code:?}, {:?})",
+            "the login screen exited ({code:?}, {:?}); starting it again",
             status.err()
         ));
         if started.elapsed() < Duration::from_secs(20) {
@@ -537,15 +593,15 @@ pub fn ui() -> io::Result<()> {
     }
 
     // Normally done at the login and hecate is gone (the message fails at once); this is for
-    // a UI that exited 0 without logging in, or whose message didn't get through.
+    // a message that didn't get through.
     if in_compositor {
         hecate_msg(&["exit"]);
     }
     Ok(())
 }
 
-/// `hecate-greetd preview`: the login screen over your session, as it is at login.
-/// Nothing logs in; Escape or "logging in" closes it.
+/// `hecate-greetd preview`: the login screen over your session, as it is at login. Nothing
+/// logs in: any answer "succeeds" and the screen pixelates away. Escape closes it.
 pub fn preview() -> io::Result<()> {
     if let Err(e) = export::sync() {
         log(format!("sync: {e}"));
@@ -554,25 +610,26 @@ pub fn preview() -> io::Result<()> {
     let runtime = sys::runtime_dir("hecate-greetd-preview")?;
     let users = vec![sessions::user_entry(&me)];
     let sessions = sessions::sessions();
-    write_choices(&runtime, &users, &sessions)?;
-    let state = json!({});
-    sys::write_json(
-        &runtime.join("selection.json"),
-        &json!({ "user": me.name, "session": pick_session(&sessions, &me.name, &state), "sessions": {} }),
-        0o600,
-    )?;
-    let qml = sys::env_or("HECATE_GREETD_QML", "");
-    if qml.is_empty() {
-        return Err(io::Error::other("HECATE_GREETD_QML is not set"));
-    }
+    let session = pick_session(&sessions, &me.name, &json!({}));
+    let mut login = Login::new(greetd::Pretend);
     run_ui(
         &UiRun {
-            qml: &qml,
+            shell: &sys::shell_bin(),
             runtime: &runtime,
-            user: Some(me.name.clone()),
             preview: true,
+            software: false,
         },
+        &mut login,
+        choices(
+            &users,
+            &sessions,
+            Some(&me.name),
+            session.as_deref(),
+            BTreeMap::new(),
+        ),
+        &sessions,
         |_| {},
+        |_, _| {},
     )?;
     Ok(())
 }
@@ -614,22 +671,93 @@ mod tests {
         );
     }
 
+    /// A stand-in for `hecate-shell greeter` that logs in through the link, then stays.
+    const FAKE_SCREEN: &str = r#"#!/bin/sh
+[ "$1" = greeter ] || exit 9
+[ "$HECATE_GREETD_FD" = 3 ] || exit 8
+read -r choices <&3
+printf '%s\n' "$choices" > "$HOME/choices"
+echo '{"type":"select","user":"guest"}' >&3
+echo '{"type":"start","id":1,"user":"cakes"}' >&3
+read -r prompt <&3
+printf '%s\n' "$prompt" > "$HOME/prompt"
+echo '{"type":"answer","id":1,"text":"pw"}' >&3
+read -r ok <&3
+printf '%s\n' "$ok" > "$HOME/ok"
+echo '{"type":"launch","id":1,"session":"hecate"}' >&3
+exec sleep 30
+"#;
+
     #[test]
-    fn a_request_is_heard_once_per_write() {
-        let dir = std::env::temp_dir().join(format!("hg-request-{}", std::process::id()));
+    fn the_screen_logs_in_through_the_link_and_is_stopped_after_the_handover() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hg-run-ui-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let mut requests = Requests {
-            path: dir.join("request.json"),
-            seen: None,
-        };
-        assert_eq!(requests.poll(), None, "nothing asked yet");
-        fs::write(&requests.path, b"{\"user\": \"gue").unwrap();
-        assert_eq!(requests.poll(), None, "half written");
-        fs::write(&requests.path, b"{\"user\": \"guest\", \"seq\": 1}").unwrap();
-        assert_eq!(requests.poll().as_deref(), Some("guest"));
-        assert_eq!(requests.poll(), None, "heard already");
-        fs::write(&requests.path, b"{\"user\": \"cakes\", \"seq\": 12}").unwrap();
-        assert_eq!(requests.poll().as_deref(), Some("cakes"));
+        let shell = dir.join("fake-shell");
+        fs::write(&shell, FAKE_SCREEN).unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        let sessions = vec![sessions::Session {
+            id: "hecate".into(),
+            name: "hecate".into(),
+            comment: String::new(),
+            exec: vec!["hecate".into()],
+            desktop_names: vec![],
+        }];
+        let users = vec![User {
+            name: "cakes".into(),
+            display_name: "Cakes".into(),
+            uid: 1000,
+            avatar: None,
+            shared: false,
+        }];
+        let mut login = Login::new(greetd::Pretend);
+        let mut selected = Vec::new();
+        let mut launches = Vec::new();
+        let started = Instant::now();
+        let end = run_ui(
+            &UiRun {
+                shell: shell.to_str().unwrap(),
+                runtime: &dir,
+                preview: false,
+                software: false,
+            },
+            &mut login,
+            choices(
+                &users,
+                &sessions,
+                Some("cakes"),
+                Some("hecate"),
+                BTreeMap::new(),
+            ),
+            &sessions,
+            |u| selected.push(u.to_owned()),
+            |u, s| launches.push((u.to_owned(), s.to_owned())),
+        )
+        .unwrap();
+        assert_eq!(selected, ["guest"]);
+        assert_eq!(launches, [("cakes".to_owned(), "hecate".to_owned())]);
+        assert_eq!(end.launched, Some(("cakes".into(), "hecate".into())));
+        assert!(login.launched());
+        // It stayed up after the launch until the supervisor stopped it.
+        let took = started.elapsed();
+        assert!(
+            took >= HANDOVER_GRACE && took < Duration::from_secs(10),
+            "{took:?}"
+        );
+        let home = dir.join("home");
+        let choices: Value =
+            serde_json::from_str(&fs::read_to_string(home.join("choices")).unwrap()).unwrap();
+        assert_eq!(choices["type"], "choices");
+        assert_eq!(choices["users"][0]["display_name"], "Cakes");
+        let prompt: Value =
+            serde_json::from_str(&fs::read_to_string(home.join("prompt")).unwrap()).unwrap();
+        assert_eq!(
+            prompt,
+            json!({ "type": "prompt", "id": 1, "text": "Password:", "secret": true })
+        );
+        let ok: Value =
+            serde_json::from_str(&fs::read_to_string(home.join("ok")).unwrap()).unwrap();
+        assert_eq!(ok, json!({ "type": "success", "id": 1 }));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

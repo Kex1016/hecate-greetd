@@ -9,9 +9,46 @@ unsafe extern "C" {
     fn getuid() -> u32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+    fn dup2(old: i32, new: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
 const PR_SET_PDEATHSIG: i32 = 1;
+const F_SETFD: i32 = 2;
+
+/// In a child between fork and exec: make `fd` the child's `target`, open across the exec.
+pub fn hand_fd(fd: i32, target: i32) -> io::Result<()> {
+    // SAFETY: dup2 and fcntl are async-signal-safe and only touch this process's fd table.
+    let ok = unsafe {
+        if fd == target {
+            // dup2 onto itself keeps close-on-exec: clear it instead.
+            fcntl(target, F_SETFD, 0) == 0
+        } else {
+            dup2(fd, target) == target
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Overwrite with zeros in a way the compiler keeps (a password was in it).
+pub fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: a valid, aligned &mut u8.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// [`wipe`] a string's bytes and empty it.
+pub fn wipe_string(s: &mut String) {
+    // SAFETY: all zeros is valid UTF-8, and the string is emptied right after.
+    wipe(unsafe { s.as_bytes_mut() });
+    s.clear();
+}
 
 /// In a child between fork and exec: get SIGTERM when the parent dies, so a UI never outlives
 /// its supervisor.
@@ -93,8 +130,9 @@ pub fn hecate_bin() -> String {
     env_or("HECATE_GREETD_HECATE", "hecate")
 }
 
-pub fn qs_bin() -> String {
-    env_or("HECATE_GREETD_QS", "qs")
+/// The native shell, whose `greeter` command is the login screen.
+pub fn shell_bin() -> String {
+    env_or("HECATE_GREETD_SHELL", "hecate-shell")
 }
 
 /// `$XDG_RUNTIME_DIR/<name>`, created 0700. Falls back to /tmp when there is no runtime dir.

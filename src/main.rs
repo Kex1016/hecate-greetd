@@ -1,14 +1,23 @@
 //! hecate-greetd: a greetd greeter that is hecate's own lock screen.
 
 mod export;
+mod greetd;
 mod greeter;
+mod link;
+mod login;
 mod sessions;
 mod sys;
 
 use std::process::ExitCode;
 
+/// A line on stderr and in the journal (`journalctl -t hecate-greetd`).
+pub fn log(msg: impl AsRef<str>) {
+    eprintln!("hecate-greetd: {}", msg.as_ref());
+    sys::journal(msg.as_ref());
+}
+
 const USAGE: &str = "\
-hecate-greetd: greetd greeter for hecate, the haiiro login screen
+hecate-greetd: greetd greeter for hecate, the haiiro login screen (hecate-shell greeter)
 
 Usage:
   hecate-greetd session [-- <hecate args>]   greetd's default_session command (as the greeter)
