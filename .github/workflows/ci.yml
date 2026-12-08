@@ -1,0 +1,85 @@
+name: CI
+
+# check         the flake's checks against this repository's own lock.
+# cakeos-build  the package again with the hecate and nixpkgs CakeOS has locked, which is what a
+#               CakeOS machine, the cakeos desktop CI and `HECATE_GREETD_SRC=... ./build-vm.sh`
+#               build (cakeos's hecate-greetd input follows its hecate).
+#
+# Both pull from CakeOS's Attic cache and push what they built to it (.github/cache/attic.sh).
+# Pushing needs the ATTIC_TOKEN secret (a push token for the `cakeos` cache) and never happens
+# for pull requests from forks; without it everything still builds.
+
+on:
+  push:
+    branches: [main, feat/native-shell]
+  pull_request:
+
+env:
+  ATTIC_ENDPOINT: https://attic.haiiro.moe
+  ATTIC_CACHE: cakeos
+  # Kept in step with Kex1016/cakeos modules/cakeos/cakeos-cache.json and nixConfig in flake.nix.
+  ATTIC_SUBSTITUTER: https://attic.haiiro.moe/cakeos
+  ATTIC_PUBLIC_KEY: cakeos:YT2vPHhA+R6JUREc4X8PYPgkzswRbCra2g/risqzCMI=
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+          sudo docker image prune --all --force || true
+          df -h /
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ github.token }}
+            extra-substituters = ${{ env.ATTIC_SUBSTITUTER }}
+            extra-trusted-public-keys = ${{ env.ATTIC_PUBLIC_KEY }}
+      - name: Record the store
+        run: .github/cache/attic.sh snapshot "$RUNNER_TEMP/store-before"
+      - name: Build and check
+        run: nix flake check -L
+      - name: Push to the cache
+        # Also after a failed check: whatever did build is still worth keeping.
+        if: ${{ !cancelled() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+        run: .github/cache/attic.sh push "$RUNNER_TEMP/store-before"
+
+  cakeos-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ github.token }}
+            extra-substituters = ${{ env.ATTIC_SUBSTITUTER }}
+            extra-trusted-public-keys = ${{ env.ATTIC_PUBLIC_KEY }}
+      # cakeos's hecate and root nixpkgs inputs, from main's flake.lock (the repository is public).
+      - name: Find CakeOS's hecate and nixpkgs
+        id: lock
+        run: |
+          lock=$(curl -fsSL https://raw.githubusercontent.com/Kex1016/cakeos/main/flake.lock)
+          ref() { jq -r ".nodes[.nodes.root.inputs.$1].locked | \"\(.type):\(.owner)/\(.repo)/\(.rev)\"" <<< "$lock"; }
+          echo "CakeOS's hecate: $(ref hecate), nixpkgs: $(ref nixpkgs)"
+          echo "hecate=$(ref hecate)" >> "$GITHUB_OUTPUT"
+          echo "nixpkgs=$(ref nixpkgs)" >> "$GITHUB_OUTPUT"
+      - name: Record the store
+        run: .github/cache/attic.sh snapshot "$RUNNER_TEMP/store-before"
+      - name: Build the package with CakeOS's inputs
+        run: |
+          nix build -L --no-link --no-write-lock-file \
+            --override-input hecate '${{ steps.lock.outputs.hecate }}' \
+            --override-input hecate/nixpkgs '${{ steps.lock.outputs.nixpkgs }}' \
+            .#packages.x86_64-linux.hecate-greetd
+      - name: Push to the cache
+        if: ${{ !cancelled() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+        run: .github/cache/attic.sh push "$RUNNER_TEMP/store-before"
