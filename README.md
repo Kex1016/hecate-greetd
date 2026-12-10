@@ -1,4 +1,9 @@
-# hecate-greetd
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/hecate-greetd-lockup-dark.svg">
+    <img alt="hecate-greetd" src="assets/logo/hecate-greetd-lockup-light.svg" width="681">
+  </picture>
+</h1>
 
 A [greetd](https://sr.ht/~kennylevinsen/greetd/) greeter for
 [hecate](https://github.com/Kex1016/hecate). The login screen is the haiiro greeter, a QuickShell

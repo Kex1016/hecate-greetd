@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 12" width="22" height="12" shape-rendering="crispEdges">
+<style>.ink{fill:#31748f}.hi{fill:#9ccfd8}@media (prefers-color-scheme:light){.ink{fill:#286983}.hi{fill:#56949f}}</style>
+<path class="ink" d="M3 0h2v1h-2zM17 0h2v1h-2zM1 1h3v1h-3zM18 1h3v1h-3zM1 2h2v1h-2zM19 2h2v1h-2zM0 3h3v1h-3zM19 3h3v1h-3zM0 4h3v1h-3zM19 4h3v1h-3zM0 5h3v1h-3zM19 5h3v1h-3zM0 6h3v1h-3zM19 6h3v1h-3zM0 7h3v1h-3zM19 7h3v1h-3zM0 8h3v1h-3zM19 8h3v1h-3zM1 9h2v1h-2zM19 9h2v1h-2zM1 10h3v1h-3zM18 10h3v1h-3zM3 11h2v1h-2zM17 11h2v1h-2z"/>
+<path class="hi" d="M9 1h4v1h-4zM7 2h8v1h-8zM7 3h3v1h-3zM12 3h3v1h-3zM6 4h3v1h-3zM13 4h3v1h-3zM6 5h3v1h-3zM13 5h3v1h-3zM6 6h4v1h-4zM12 6h4v1h-4zM6 7h3v1h-3zM13 7h3v1h-3zM7 8h2v1h-2zM13 8h2v1h-2zM7 9h8v1h-8zM9 10h4v1h-4z"/>
+</svg>
