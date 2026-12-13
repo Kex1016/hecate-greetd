@@ -173,10 +173,49 @@ fn prepare_resume(runtime: &Path, state: &Value) -> bool {
     }
 }
 
-/// What the greeter adds to a user's tables: nothing of theirs can take its place.
-fn with_own_settings(mut fragment: Value, runtime: &Path) -> Value {
+/// What the greeter adds to a user's tables: nothing of theirs can take its place. `state` is
+/// the copy of their output profiles, which becomes this hecate's output state file; without
+/// one the greeter's hecate keeps none.
+fn with_own_settings(mut fragment: Value, runtime: &Path, state: Option<&Path>) -> Value {
     fragment["background"] = json!({ "blobs": { "resume": resume_file(runtime) } });
+    fragment["output_state"] = match state {
+        Some(path) => json!({ "enable": true, "path": path }),
+        None => json!({ "enable": false }),
+    };
     fragment
+}
+
+/// The selected user's output profiles as a file of the greeter's own, named by what is in it
+/// (hecate reads its state file again only when the path changes). Older copies go.
+fn write_user_profiles(runtime: &Path, file: Option<crate::outputs::StateFile>) -> Option<PathBuf> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let keep = file.and_then(|f| {
+        let text = f.to_toml();
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        let path = runtime.join(format!("outputs-{:016x}.toml", h.finish()));
+        // the same copy is kept: hecate notes in it which profile it last used
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return Some(path);
+        }
+        match sys::write_atomic(&path, text.as_bytes(), 0o600) {
+            Ok(()) => Some(path),
+            Err(e) => {
+                log(format!("writing {}: {e}", path.display()));
+                None
+            }
+        }
+    });
+    if let Ok(entries) = fs::read_dir(runtime) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("outputs-") && name.ends_with(".toml") && Some(e.path()) != keep {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    keep
 }
 
 /// The selected user's keyboard and monitor layout, checked by `hecate validate` before hecate
@@ -188,11 +227,18 @@ fn write_user_compositor(runtime: &Path, user: Option<&str>) -> bool {
         .as_ref()
         .map(|snap| export::compositor_fragment(snap))
         .unwrap_or_else(|| json!({}));
+    let profiles = write_user_profiles(runtime, snap.as_deref().and_then(export::output_profiles));
     let path = runtime.join("user.json");
     let old = fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    if old == Some(with_own_settings(fragment.clone(), runtime)) {
+    if old
+        == Some(with_own_settings(
+            fragment.clone(),
+            runtime,
+            profiles.as_deref(),
+        ))
+    {
         return false;
     }
     let candidate = runtime.join("ui/user.check.json");
@@ -216,7 +262,7 @@ fn write_user_compositor(runtime: &Path, user: Option<&str>) -> bool {
         }
         let _ = fs::remove_file(&candidate);
     }
-    let checked = with_own_settings(checked, runtime);
+    let checked = with_own_settings(checked, runtime, profiles.as_deref());
     if old.as_ref() == Some(&checked) {
         return false;
     }
@@ -660,15 +706,47 @@ mod tests {
         let runtime = Path::new("/run/user/1/hecate-greetd");
         let theirs = json!({
             "keyboard": { "layout": "hu" },
-            "background": { "blobs": { "enable": false, "resume": "/etc/passwd" } }
+            "background": { "blobs": { "enable": false, "resume": "/etc/passwd" } },
+            "output_state": { "path": "/etc/shadow" }
         });
         assert_eq!(
-            with_own_settings(theirs, runtime),
+            with_own_settings(theirs.clone(), runtime, None),
             json!({
                 "keyboard": { "layout": "hu" },
-                "background": { "blobs": { "resume": "/run/user/1/hecate-greetd/ui/resume-blobs.json" } }
+                "background": { "blobs": { "resume": "/run/user/1/hecate-greetd/ui/resume-blobs.json" } },
+                "output_state": { "enable": false }
             })
         );
+        let copy = runtime.join("outputs-00.toml");
+        assert_eq!(
+            with_own_settings(theirs, runtime, Some(&copy))["output_state"],
+            json!({ "enable": true, "path": "/run/user/1/hecate-greetd/outputs-00.toml" })
+        );
+    }
+
+    #[test]
+    fn the_users_profiles_become_a_copy_of_the_greeters_own() {
+        let runtime = std::env::temp_dir().join(format!("hg-profiles-{}", std::process::id()));
+        fs::create_dir_all(&runtime).unwrap();
+        let file = crate::outputs::StateFile::parse(
+            "[[profile]]\nmonitors = [\"LG OLED55 \"]\n[profile.outputs.\"LG OLED55 \"]\nscale = 2.0\n",
+        );
+        let a = write_user_profiles(&runtime, file.clone()).unwrap();
+        assert!(a.starts_with(&runtime));
+        let text = fs::read_to_string(&a).unwrap();
+        assert!(text.contains("scale = 2.0"), "{text}");
+        // hecate writes into its copy; the same profiles keep that copy
+        fs::write(&a, format!("{text}\n# touched\n")).unwrap();
+        assert_eq!(write_user_profiles(&runtime, file.clone()), Some(a.clone()));
+        assert!(fs::read_to_string(&a).unwrap().contains("touched"));
+        // another user's (or none): the old copy goes
+        let other = crate::outputs::StateFile::parse("[[profile]]\nmonitors = [\"x\"]\n");
+        let b = write_user_profiles(&runtime, other).unwrap();
+        assert_ne!(a, b);
+        assert!(!a.exists());
+        assert_eq!(write_user_profiles(&runtime, None), None);
+        assert!(!b.exists());
+        fs::remove_dir_all(&runtime).unwrap();
     }
 
     /// A stand-in for `hecate-shell greeter` that logs in through the link, then stays.

@@ -12,6 +12,7 @@
 //!   home-<time>/
 //!     .face                     avatar
 //!     compositor.json           hecate settings for the login screen (outputs, keyboard, ...)
+//!     outputs.toml              the output profiles Settings › displays keeps (see `outputs`)
 //!     manifest.json
 //!   blobs.json                  where the session's hecate left its blobs, written by hecate
 //!                               itself (`background.blobs.save`) when it exits, which the
@@ -30,6 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
+use crate::outputs;
 use crate::sys::{self, Passwd};
 
 /// Compositor tables the login screen takes from a user: where their monitors are and how
@@ -75,6 +77,11 @@ pub fn snapshot(user: &Passwd) -> Option<PathBuf> {
     }
     let snap = dir.join(name);
     sys::is_owned_dir(&snap, user.uid).then_some(snap)
+}
+
+/// The output profiles in a snapshot, checked again: the export is the user's to write.
+pub fn output_profiles(snap: &Path) -> Option<outputs::StateFile> {
+    outputs::read(&snap.join(outputs::FILE))
 }
 
 /// The avatar in a snapshot, as a path the greeter can load.
@@ -169,6 +176,8 @@ pub fn sync() -> io::Result<Value> {
         return Ok(status);
     }
 
+    // hecate settings from the running compositor (Nix config + the shell's hecate page).
+    let running = running_compositor_config();
     let (secs, nanos) = now();
     let snap_name = format!("home-{secs}{nanos:09}");
     let snap = dir.join(&snap_name);
@@ -185,7 +194,6 @@ pub fn sync() -> io::Result<Value> {
             }
         }
 
-        // hecate settings from the running compositor (Nix config + the shell's hecate page).
         let mut keys: Vec<&str> = Vec::new();
         if flag("displays") {
             keys.extend(COMPOSITOR_KEYS_DISPLAYS);
@@ -193,14 +201,27 @@ pub fn sync() -> io::Result<Value> {
         if flag("input") {
             keys.extend(COMPOSITOR_KEYS_INPUT);
         }
-        let compositor = match running_compositor_config() {
-            Some(cfg) => pick(&cfg, &keys),
+        let compositor = match &running {
+            Some(cfg) => pick(cfg, &keys),
             // Not in a hecate session (a TTY, ssh): keep what the last sync found.
             None => snapshot(&me)
                 .map(|old| pick(&compositor_fragment(&old), &keys))
                 .unwrap_or_else(|| json!({})),
         };
         sys::write_json(&snap.join("compositor.json"), &compositor, 0o640)?;
+
+        // The profiles Settings › displays keeps, so the login screen lays out the same
+        // monitors the same way, by make and serial rather than by port.
+        let mut profiles = 0;
+        if flag("displays") {
+            let state_home = xdg("XDG_STATE_HOME", &home, ".local/state");
+            if let Some(file) = outputs::user_path(running.as_ref(), &home, &state_home)
+                .and_then(|p| outputs::read(&p))
+            {
+                profiles = file.profiles.len();
+                sys::write_atomic(&snap.join(outputs::FILE), file.to_toml().as_bytes(), 0o640)?;
+            }
+        }
 
         let outputs: Vec<String> = compositor
             .get("outputs")
@@ -214,6 +235,7 @@ pub fn sync() -> io::Result<Value> {
             "files": u32::from(avatar),
             "avatar": avatar,
             "outputs": outputs,
+            "profiles": profiles,
             "keyboard": compositor.get("keyboard").and_then(|k| k.get("layout")).cloned().unwrap_or(Value::Null),
         });
         sys::write_json(&snap.join("manifest.json"), &status, 0o640)?;
