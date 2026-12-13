@@ -5,6 +5,7 @@ mod greetd;
 mod greeter;
 mod link;
 mod login;
+mod outputs;
 mod sessions;
 mod sys;
 
@@ -43,10 +44,11 @@ fn main() -> ExitCode {
                 println!("{status}");
             } else if status["shared"] == true {
                 println!(
-                    "synced {} for the login screen: keyboard {}, displays {}, avatar {}",
+                    "synced {} for the login screen: keyboard {}, displays {}, display profiles {}, avatar {}",
                     status["user"].as_str().unwrap_or("?"),
                     status["keyboard"],
                     status["outputs"],
+                    status["profiles"],
                     if status["avatar"] == true {
                         "yes"
                     } else {

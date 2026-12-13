@@ -10,6 +10,8 @@ rust-version = "1.85"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Orrery's output profiles (hecate's state file), read and written back for the login screen
+toml = "1"
 
 [profile.release]
 lto = true
