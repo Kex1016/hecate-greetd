@@ -30,7 +30,17 @@ push)
     attic=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#attic-client)
     # The token only lives in this step's environment and the client's config on the runner.
     "$attic/bin/attic" login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN" > /dev/null
-    "$attic/bin/attic" push --stdin "ci:$ATTIC_CACHE" < "$new"
+    # The cache is a convenience, not a gate: a push that times out (os error 110 when many
+    # runners upload at once) is retried with fewer parallel uploads (attic skips what already
+    # arrived), then left as a warning so a green build stays green.
+    for jobs in 4 2 1; do
+        if "$attic/bin/attic" push --jobs "$jobs" --stdin "ci:$ATTIC_CACHE" < "$new"; then
+            exit 0
+        fi
+        echo "push with $jobs parallel uploads failed"
+        [ "$jobs" = 1 ] || sleep 30
+    done
+    echo "::warning title=Cache push failed::built, but not everything reached the cache."
     ;;
 *)
     echo "usage: $0 snapshot|push <file>" >&2
