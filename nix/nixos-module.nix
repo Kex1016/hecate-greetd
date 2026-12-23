@@ -206,9 +206,11 @@ in
       example = lib.literalExpression ''{ time.format = "h:mm AP"; }'';
       description = ''
         Settings of the shell for the login screen, as in a user's
-        `~/.config/illogical-impulse/config.json` (the native shell reads the same file). The login screen is the same for every
-        user, so nothing of theirs is read: what it shows (the clock's format, say) is set
-        here.
+        `~/.config/illogical-impulse/config.json` (the native shell reads the same file): what
+        it shows, the clock's format, say. Two are about the login screen itself:
+        `greeter.screenOff`, the seconds without input before the monitors go off (300, 0 for
+        never), which the user it opens on can set for themselves, and `greeter.listUsers`:
+        `false` offers nobody by name, whatever the users set.
       '';
     };
 

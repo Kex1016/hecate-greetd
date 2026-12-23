@@ -16,14 +16,25 @@ background as the desktop. No QuickShell, no Qt.
 - **One look for everyone.** The screen is the lock screen's: the clock, the `login: host`
   window with the user chips, the prompt, the session chips and key hints, the failure window,
   and a strip with the keyboard layout, the battery and sleep / reboot / shutdown (no password
-  needed: nobody is logged in). Nothing of the selected user's look is read: no wallpaper,
-  colours or shell config.
+  needed: nobody is logged in). Of the selected user it takes their picture, the name their
+  shell shows them by and their accessibility settings; no wallpaper, colours or other shell
+  config.
 - **The selected user's monitors and input.** Their hecate `outputs` (mode, refresh rate,
   scale, orientation, position, VRR), keyboard, input and cursor settings are merged into the
   greeter's compositor config the moment they are picked. hecate hot-plugs them, so a monitor
   plugged in later gets that user's layout. Picking another user never restarts the UI.
+- **For whoever can't see or type well.** An accessibility list bottom left: screen zoom, larger
+  text, stronger contrast, reduced motion, sticky, slow and mouse keys, a colour filter. What is
+  switched on there stays on for this screen; a user's own settings come along when they are
+  picked. The zoom's keys (`Mod+Alt+8`, `Mod+Alt+=`, `Mod+Alt+-`, `Mod+Alt` and the wheel) work
+  without it.
+- **By name too.** `other…` asks for a user name. A name nobody has and a wrong password get the
+  same answer after the same wait, and a typed name is never written to the log.
+- **Expired passwords are changed on the way in.** greetd up to 0.10.3 refuses them; the module
+  carries greetd's own fix until there is a release with it.
 - **Configured from the shell.** Settings → hecate-greetd (next to hecate): sharing on or off,
-  the monitor layout and input the login screen takes, and Sync now and Preview.
+  the monitor layout and input the login screen takes, when it turns the monitors off
+  (5 minutes), whether it lists users, and Sync now and Preview.
 
 ## How it fits together
 
@@ -52,7 +63,8 @@ crashes; it cancels the session the screen left open and starts the screen again
 The greeter can't read home directories, so the user's shell shares what it needs:
 `hecate-greetd sync` (run by the shell at startup and after any relevant change) copies the
 compositor tables the login screen takes (`outputs`, `keyboard`, `input`, `cursor`) from the
-running hecate into `/var/lib/hecate-greetd/users/<user>/`, which the user owns and the
+running hecate, their picture, their name and what they set for the login screen itself into
+`/var/lib/hecate-greetd/users/<user>/`, which the user owns and the
 `greeter` group reads. Snapshots are swapped atomically, and old copies of wallpapers, colours
 and splash pictures are pruned. Nothing else of the user's leaves their home.
 
@@ -132,7 +144,7 @@ Options (`services.hecate-greetd.*`):
 | `defaultUser` | first user | selected on the first start; after that the last to log in |
 | `defaultSession` | `services.displayManager.defaultSession` | else `hecate` |
 | `settings` | `{ }` | hecate config for the greeter's compositor, under each user's outputs, keyboard, input and cursor. The background is not set here: it is always the blobs |
-| `shellSettings` | `{ }` | settings of the shell for the login screen, e.g. `{ time.format = "h:mm AP"; }`. Nothing of a user's is read |
+| `shellSettings` | `{ }` | settings of the shell for the login screen, e.g. `{ time.format = "h:mm AP"; }`. `greeter.screenOff` (seconds, 0 for never) and `accessibility` count until a user sets their own; `greeter.listUsers = false` hides the user list whatever they set |
 | `fonts` | the haiiro set from the hecate flake | installed system-wide with their fontconfig file, so the fallback order holds for every program. IBM VGA 8x16, Jacquard 24, GNU Unifont as fallback |
 | `hideConsole` | `true` | keeps the text console off tty1 (see above) |
 | `extraPackages` | `[ ]` | packages the login screen needs, installed system-wide. Add the cursor theme your `settings.cursor` names |
@@ -149,7 +161,8 @@ services.hecate-greetd = {
 
 `services.displayManager.autoLogin` maps to greetd's `initial_session` (straight into hecate).
 The PAM stack is greetd's (the system `login` stack); the gnome-keyring is unlocked with the
-login password.
+login password. When an expired password is changed at login the keyring keeps the old one, because
+it can't be reached before the session starts: from the next login on, apps ask for that one.
 
 The module also puts `hecate-handover-capture` on the system path (see above) and creates
 `/run/hecate-greetd` for the greeter's blob file.
