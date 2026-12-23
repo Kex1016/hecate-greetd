@@ -11,7 +11,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/native-shell]
+    branches: [main, feat/native-shell, feat/desktop-gaps]
   pull_request:
 
 env:
@@ -39,11 +39,22 @@ jobs:
             access-tokens = github.com=${{ github.token }}
             extra-substituters = ${{ env.ATTIC_SUBSTITUTER }}
             extra-trusted-public-keys = ${{ env.ATTIC_PUBLIC_KEY }}
+            # A NAR the cache fails to serve is built here instead of failing the run, and
+            # HTTP/1.1 avoids the "Stream error in the HTTP/2 framing layer" the cache's proxy
+            # has cut downloads with.
+            fallback = true
+            http2 = false
+            # This also counts the time a request waits for one of the 25 connections, and Nix asks
+            # for thousands of narinfos at once: 15 s ran out and switched both caches off.
+            connect-timeout = 300
       - name: Record the store
         run: .github/cache/attic.sh snapshot "$RUNNER_TEMP/store-before"
       - name: Build and check
         run: nix flake check -L
       - name: Push to the cache
+        # An upload the cache turns down says nothing about the code.
+        continue-on-error: true
+        timeout-minutes: 90
         # Also after a failed check: whatever did build is still worth keeping.
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
         env:
@@ -61,6 +72,14 @@ jobs:
             access-tokens = github.com=${{ github.token }}
             extra-substituters = ${{ env.ATTIC_SUBSTITUTER }}
             extra-trusted-public-keys = ${{ env.ATTIC_PUBLIC_KEY }}
+            # A NAR the cache fails to serve is built here instead of failing the run, and
+            # HTTP/1.1 avoids the "Stream error in the HTTP/2 framing layer" the cache's proxy
+            # has cut downloads with.
+            fallback = true
+            http2 = false
+            # This also counts the time a request waits for one of the 25 connections, and Nix asks
+            # for thousands of narinfos at once: 15 s ran out and switched both caches off.
+            connect-timeout = 300
       # cakeos's hecate and root nixpkgs inputs, from main's flake.lock (the repository is public).
       - name: Find CakeOS's hecate and nixpkgs
         id: lock
@@ -79,6 +98,9 @@ jobs:
             --override-input hecate/nixpkgs '${{ steps.lock.outputs.nixpkgs }}' \
             .#packages.x86_64-linux.hecate-greetd
       - name: Push to the cache
+        # An upload the cache turns down says nothing about the code.
+        continue-on-error: true
+        timeout-minutes: 90
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
