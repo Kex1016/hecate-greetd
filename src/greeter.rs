@@ -10,8 +10,8 @@
 //! layout when one is picked.
 //!
 //! At a login the screen pixelates out until only the blobs are left and asks for the session;
-//! once greetd has started it the supervisor writes `launched.json`, remembers the login and
-//! tells hecate to exit: hecate leaves that frame up and writes down where its blobs were
+//! once greetd has started it the supervisor remembers the login and tells hecate to exit:
+//! hecate leaves that frame up and writes down where its blobs were
 //! (`background.blobs.save`), and the session's hecate carries on from there with its first
 //! frame. The screen never quits by itself: it goes with the compositor.
 
@@ -362,7 +362,6 @@ fn prepare_home(runtime: &Path) -> io::Result<PathBuf> {
 /// Start `<shell> greeter` with its end of the link as fd [`link::CHILD_FD`].
 fn spawn_ui(run: &UiRun) -> io::Result<(Child, UnixStream)> {
     let home = prepare_home(run.runtime)?;
-    let _ = fs::remove_file(run.runtime.join("launched.json"));
     let (ours, theirs) = UnixStream::pair()?;
     let mut cmd = Command::new(run.shell);
     cmd.arg("greeter");
@@ -375,7 +374,9 @@ fn spawn_ui(run: &UiRun) -> io::Result<(Child, UnixStream)> {
         // Nothing but the greeter's own config and panel.
         .env_remove("HECATE_SHELL_CONFIG")
         .env_remove("HECATE_SHELL_PANELS")
-        .env_remove("HECATE_SHELL_SOCKET");
+        .env_remove("HECATE_SHELL_SOCKET")
+        // greetd's socket is the supervisor's alone: the screen has the link.
+        .env_remove("GREETD_SOCK");
     if run.preview {
         cmd.env("HECATE_GREETD_PREVIEW", "1");
     } else {
@@ -589,11 +590,6 @@ pub fn ui() -> io::Result<()> {
                 // greetd has the session and starts it once hecate is gone. Remember the
                 // login first: this process goes down with hecate too, or soon after.
                 remember_login(&mut state, who, what);
-                let _ = sys::write_json(
-                    &ui.join("launched.json"),
-                    &json!({ "user": who, "session": what }),
-                    0o600,
-                );
                 log(format!(
                     "logging in after {:.1} s, telling hecate to exit",
                     started.elapsed().as_secs_f64()
@@ -609,7 +605,7 @@ pub fn ui() -> io::Result<()> {
         };
         let code = status.as_ref().ok().and_then(ExitStatus::code);
         // A login: greetd took the session (any exit status after that).
-        let launched = launched || login.launched() || ui.join("launched.json").is_file();
+        let launched = launched || login.launched();
         log(format!(
             "the login screen ended ({code:?}, launched: {launched}) after {:.1} s",
             started.elapsed().as_secs_f64()
@@ -753,6 +749,7 @@ mod tests {
     const FAKE_SCREEN: &str = r#"#!/bin/sh
 [ "$1" = greeter ] || exit 9
 [ "$HECATE_GREETD_FD" = 3 ] || exit 8
+printf '%s\n' "${GREETD_SOCK-unset}" > "$HOME/greetd-sock"
 read -r choices <&3
 printf '%s\n' "$choices" > "$HOME/choices"
 echo '{"type":"select","user":"guest"}' >&3
@@ -788,6 +785,9 @@ exec sleep 30
             avatar: None,
             shared: false,
         }];
+        // As under greetd, which gives its greeter the socket: only this process's.
+        // SAFETY: no other test in this crate reads or writes this variable.
+        unsafe { std::env::set_var("GREETD_SOCK", "/run/greetd-test.sock") };
         let mut login = Login::new(greetd::Pretend);
         let mut selected = Vec::new();
         let mut launches = Vec::new();
@@ -823,6 +823,10 @@ exec sleep 30
             "{took:?}"
         );
         let home = dir.join("home");
+        assert_eq!(
+            fs::read_to_string(home.join("greetd-sock")).unwrap(),
+            "unset\n"
+        );
         let choices: Value =
             serde_json::from_str(&fs::read_to_string(home.join("choices")).unwrap()).unwrap();
         assert_eq!(choices["type"], "choices");
