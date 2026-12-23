@@ -363,7 +363,8 @@ in
     fonts.fontconfig.confPackages = cfg.fonts;
 
     # Unlock the keyring with the login password, as the shell's lock screen does.
-    security.pam.services.greetd.enableGnomeKeyring = lib.mkDefault true;
+    # greetd's own stack only includes this one.
+    security.pam.services.login.enableGnomeKeyring = lib.mkDefault true;
     hardware.graphics.enable = lib.mkDefault true;
     # Power off, reboot and suspend from the login screen.
     security.polkit.enable = lib.mkDefault true;
