@@ -68,6 +68,22 @@ pub fn user_entry(p: &Passwd) -> User {
     }
 }
 
+/// Give the login screen its own copies of the avatars, in `dir`: the file is opened once, so
+/// what was checked is what the screen loads, whatever its owner puts there afterwards. One that
+/// can't be read (not a plain file, too big) is left out.
+pub fn copy_avatars(users: &mut [User], dir: &Path) {
+    for user in users {
+        let Some(path) = user.avatar.take() else {
+            continue;
+        };
+        let copy = dir.join(format!("avatar-{}", user.uid));
+        user.avatar = sys::read_limited(Path::new(&path), export::MAX_SMALL)
+            .filter(|(_, data)| !data.is_empty())
+            .and_then(|(_, data)| sys::write_atomic(&copy, &data, 0o600).ok())
+            .map(|()| copy.display().to_string());
+    }
+}
+
 fn is_nologin(shell: &str) -> bool {
     shell.is_empty() || shell.ends_with("/nologin") || shell.ends_with("/false")
 }
@@ -232,6 +248,43 @@ mod tests {
         assert_eq!(s.exec, vec!["hecate"]);
         assert_eq!(s.desktop_names, vec!["hecate"]);
         assert!(parse_desktop(&dir.join("hidden.desktop")).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_screen_gets_a_copy_of_the_avatar() {
+        let dir = std::env::temp_dir().join(format!("hg-avatars-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        let face = dir.join(".face");
+        let user = |uid: u32, avatar: &Path| User {
+            name: format!("u{uid}"),
+            display_name: String::new(),
+            uid,
+            avatar: Some(avatar.display().to_string()),
+            shared: true,
+        };
+        fs::write(&face, "picture").unwrap();
+        fs::write(dir.join("secret"), "secret").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("link")).unwrap();
+        fs::File::create(dir.join("huge"))
+            .unwrap()
+            .set_len(export::MAX_SMALL + 1)
+            .unwrap();
+        let mut users = [
+            user(1000, &face),
+            user(1001, &dir.join("link")),
+            user(1002, &dir.join("huge")),
+            user(1003, &dir.join("gone")),
+        ];
+        copy_avatars(&mut users, &dir.join("ui"));
+        // Swapped after the check: the screen doesn't see it.
+        fs::remove_file(&face).unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), &face).unwrap();
+        let given = users[0].avatar.as_deref().unwrap();
+        assert!(Path::new(given).starts_with(dir.join("ui")), "{given}");
+        assert_eq!(fs::read_to_string(given).unwrap(), "picture");
+        assert!(users[1..].iter().all(|u| u.avatar.is_none()), "{users:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 }
