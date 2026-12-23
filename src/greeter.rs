@@ -218,6 +218,24 @@ fn write_user_profiles(runtime: &Path, file: Option<crate::outputs::StateFile>) 
     keep
 }
 
+/// The selected user's accessibility settings for the login screen's own shell, which reads
+/// its config file again when it changes.
+fn write_user_accessibility(ui: &Path, user: Option<&str>) {
+    let theirs = user
+        .and_then(|name| sys::read_passwd().into_iter().find(|p| p.name == name))
+        .as_ref()
+        .and_then(export::snapshot)
+        .map(|snap| export::accessibility(&snap))
+        .unwrap_or_default();
+    if let Err(e) = sys::write_json(&ui.join(ACCESSIBILITY_FILE), &Value::Object(theirs), 0o600)
+        .and_then(|()| prepare_home(ui).map(drop))
+    {
+        log(format!(
+            "writing the login screen's accessibility settings: {e}"
+        ));
+    }
+}
+
 /// The selected user's keyboard and monitor layout, checked by `hecate validate` before hecate
 /// sees it. Returns whether `user.json` changed.
 fn write_user_compositor(runtime: &Path, user: Option<&str>) -> bool {
@@ -341,9 +359,29 @@ struct UiEnd {
     launched: Option<(String, String)>,
 }
 
+/// The user's accessibility settings, kept in the UI's directory.
+const ACCESSIBILITY_FILE: &str = "accessibility.json";
+
+/// `settings` with `theirs` laid over its `accessibility` section, key by key.
+fn with_accessibility(mut settings: Value, theirs: Option<Value>) -> Value {
+    let Some(Value::Object(theirs)) = theirs else {
+        return settings;
+    };
+    if theirs.is_empty() {
+        return settings;
+    }
+    if !settings["accessibility"].is_object() {
+        settings["accessibility"] = json!({});
+    }
+    for (key, value) in theirs {
+        settings["accessibility"][key] = value;
+    }
+    settings
+}
+
 /// The shell's home for the login screen: the same for every user, so nothing of theirs is in
 /// it. Its settings are the shell's defaults, or `HECATE_GREETD_SHELL_CONFIG` (the NixOS
-/// module's `shellSettings`).
+/// module's `shellSettings`), with the selected user's accessibility settings on top.
 fn prepare_home(runtime: &Path) -> io::Result<PathBuf> {
     let home = runtime.join("home");
     let config_dir = home.join(".config/illogical-impulse");
@@ -352,6 +390,8 @@ fn prepare_home(runtime: &Path) -> io::Result<PathBuf> {
         .and_then(|path| sys::read_json_limited(Path::new(&path), 1 << 20))
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
+    let theirs = sys::read_json_limited(&runtime.join(ACCESSIBILITY_FILE), 64 << 10);
+    let settings = with_accessibility(settings, theirs);
     sys::write_json(&config_dir.join("config.json"), &settings, 0o600)?;
     for d in [".local/state", ".cache", ".local/share"] {
         fs::create_dir_all(home.join(d))?;
@@ -556,6 +596,7 @@ pub fn ui() -> io::Result<()> {
             .filter_map(|u| Some((u.name.clone(), pick_session(&sessions, &u.name, &state)?)))
             .collect();
 
+        write_user_accessibility(&ui, user.as_deref());
         if write_user_compositor(&runtime, user.as_deref()) && in_compositor {
             // Apply the layout before the screen maps its surfaces.
             hecate_msg(&["reload"]);
@@ -583,6 +624,7 @@ pub fn ui() -> io::Result<()> {
                 }
                 // Their keyboard and monitors, while the screen stays up.
                 user = Some(name.to_string());
+                write_user_accessibility(&ui, Some(name));
                 if write_user_compositor(&runtime, Some(name)) && in_compositor {
                     hecate_msg(&["reload"]);
                 }
@@ -653,6 +695,7 @@ pub fn preview() -> io::Result<()> {
     let runtime = sys::runtime_dir("hecate-greetd-preview")?;
     let mut users = vec![sessions::user_entry(&me)];
     sessions::copy_avatars(&mut users, &runtime);
+    write_user_accessibility(&runtime, Some(&me.name));
     let sessions = sessions::sessions();
     let session = pick_session(&sessions, &me.name, &json!({}));
     let mut login = Login::new(greetd::Pretend);
@@ -697,6 +740,21 @@ mod tests {
         assert!(!prepare_resume(&runtime, &json!({ "last_user": "root" })));
         assert!(!resume_file(&runtime).exists(), "a stale copy is gone");
         fs::remove_dir_all(&runtime).unwrap();
+    }
+
+    #[test]
+    fn the_users_accessibility_goes_over_the_screens_own_settings() {
+        let base = json!({ "accessibility": { "textSize": "large", "other": 1 }, "bar": {} });
+        assert_eq!(
+            with_accessibility(base.clone(), Some(json!({ "textSize": "larger" }))),
+            json!({ "accessibility": { "textSize": "larger", "other": 1 }, "bar": {} })
+        );
+        assert_eq!(with_accessibility(base.clone(), Some(json!({}))), base);
+        assert_eq!(with_accessibility(base.clone(), None), base);
+        assert_eq!(
+            with_accessibility(json!({}), Some(json!({ "strongerContrast": true }))),
+            json!({ "accessibility": { "strongerContrast": true } })
+        );
     }
 
     #[test]

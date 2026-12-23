@@ -1,7 +1,8 @@
 //! A user's export: what the login screen takes from them.
 //!
 //! The login screen looks the same for everyone: hecate's blobs and the haiiro kit. What comes
-//! along per user is their keyboard and monitor layout and their avatar. The greeter can't
+//! along per user is their keyboard and monitor layout, their accessibility settings and their
+//! avatar. The greeter can't
 //! read home directories, so `hecate-greetd sync` (run by the user's shell) copies those into
 //! `<state>/users/<user>/`, a directory the user owns and the `greeter` group can read (setgid,
 //! created by the NixOS module):
@@ -13,6 +14,7 @@
 //!     .face                     avatar
 //!     compositor.json           hecate settings for the login screen (outputs, keyboard, ...)
 //!     outputs.toml              the output profiles Settings › displays keeps (see `outputs`)
+//!     accessibility.json        the shell's accessibility switches (text size, contrast)
 //!     manifest.json
 //!   blobs.json                  where the session's hecate left its blobs, written by hecate
 //!                               itself (`background.blobs.save`) when it exits, which the
@@ -40,6 +42,12 @@ use crate::sys::{self, Passwd};
 /// as the greeter, so it never gets through.
 pub const COMPOSITOR_KEYS_DISPLAYS: &[&str] = &["outputs"];
 pub const COMPOSITOR_KEYS_INPUT: &[&str] = &["keyboard", "input", "cursor"];
+/// Zoom, colour filters and the key helpers. Shared whatever the two switches above say: who
+/// needs them needs them to log in.
+pub const COMPOSITOR_KEYS_ACCESSIBILITY: &[&str] = &["accessibility"];
+
+/// The shell's own accessibility settings in a snapshot.
+const ACCESSIBILITY_FILE: &str = "accessibility.json";
 
 /// Also the largest avatar the login screen loads.
 pub const MAX_SMALL: u64 = 4 << 20;
@@ -106,6 +114,7 @@ pub fn compositor_fragment(snap: &Path) -> Value {
     let allowed: Vec<&str> = COMPOSITOR_KEYS_DISPLAYS
         .iter()
         .chain(COMPOSITOR_KEYS_INPUT)
+        .chain(COMPOSITOR_KEYS_ACCESSIBILITY)
         .copied()
         .collect();
     Value::Object(
@@ -113,6 +122,34 @@ pub fn compositor_fragment(snap: &Path) -> Value {
             .filter(|(k, v)| allowed.contains(&k.as_str()) && v.is_object())
             .collect(),
     )
+}
+
+/// The shell's accessibility settings in a snapshot, checked again.
+pub fn accessibility(snap: &Path) -> Map<String, Value> {
+    sys::read_json_limited(&snap.join(ACCESSIBILITY_FILE), 64 << 10)
+        .map(|v| switches(&v))
+        .unwrap_or_default()
+}
+
+/// The switches and choices of an accessibility section: booleans, numbers and short plain
+/// words. A path, a command or anything nested is not one.
+fn switches(section: &Value) -> Map<String, Value> {
+    let plain = |v: &Value| match v {
+        Value::Bool(_) | Value::Number(_) => true,
+        Value::String(s) => {
+            s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }
+        _ => false,
+    };
+    section
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| plain(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Where the user's session left its blobs (hecate's `background.blobs.save`, pointed here by
@@ -204,6 +241,7 @@ pub fn sync() -> io::Result<Value> {
         if flag("input") {
             keys.extend(COMPOSITOR_KEYS_INPUT);
         }
+        keys.extend(COMPOSITOR_KEYS_ACCESSIBILITY);
         let compositor = match &running {
             Some(cfg) => pick(cfg, &keys),
             // Not in a hecate session (a TTY, ssh): keep what the last sync found.
@@ -212,6 +250,15 @@ pub fn sync() -> io::Result<Value> {
                 .unwrap_or_else(|| json!({})),
         };
         sys::write_json(&snap.join("compositor.json"), &compositor, 0o640)?;
+        let accessibility = shell_config
+            .get("accessibility")
+            .map(switches)
+            .unwrap_or_default();
+        sys::write_json(
+            &snap.join(ACCESSIBILITY_FILE),
+            &Value::Object(accessibility),
+            0o640,
+        )?;
 
         // The profiles Settings › displays keeps, so the login screen lays out the same
         // monitors the same way, by make and serial rather than by port.
@@ -369,6 +416,31 @@ mod tests {
             out,
             json!({ "outputs": { "DP-1": { "mode": "1920x1080@60" } }, "keyboard": { "layout": "hu" } })
         );
+    }
+
+    #[test]
+    fn takes_accessibility_switches_only() {
+        let section = json!({
+            "textSize": "larger",
+            "strongerContrast": true,
+            "delay": 300,
+            "command": "rm -rf /",
+            "path": "/etc/shadow",
+            "nested": { "textSize": "large" },
+            "list": [1]
+        });
+        assert_eq!(
+            Value::Object(switches(&section)),
+            json!({ "textSize": "larger", "strongerContrast": true, "delay": 300 })
+        );
+        assert!(switches(&json!("larger")).is_empty());
+
+        let tmp = std::env::temp_dir().join(format!("hg-access-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(accessibility(&tmp).is_empty());
+        fs::write(tmp.join(ACCESSIBILITY_FILE), section.to_string()).unwrap();
+        assert_eq!(accessibility(&tmp).len(), 3);
+        fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
