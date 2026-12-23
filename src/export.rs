@@ -41,7 +41,8 @@ use crate::sys::{self, Passwd};
 pub const COMPOSITOR_KEYS_DISPLAYS: &[&str] = &["outputs"];
 pub const COMPOSITOR_KEYS_INPUT: &[&str] = &["keyboard", "input", "cursor"];
 
-const MAX_SMALL: u64 = 4 << 20;
+/// Also the largest avatar the login screen loads.
+pub const MAX_SMALL: u64 = 4 << 20;
 /// A few kilobytes per monitor; anything bigger isn't hecate's.
 const MAX_BLOBS: u64 = 1 << 20;
 
@@ -84,7 +85,8 @@ pub fn output_profiles(snap: &Path) -> Option<outputs::StateFile> {
     outputs::read(&snap.join(outputs::FILE))
 }
 
-/// The avatar in a snapshot, as a path the greeter can load.
+/// The avatar in a snapshot. The file is the user's to swap at any time: the login screen gets a
+/// copy ([`crate::sessions::copy_avatars`]), never this path.
 pub fn avatar(snap: &Path) -> Option<PathBuf> {
     [".face", ".face.icon"]
         .iter()

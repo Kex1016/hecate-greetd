@@ -538,7 +538,8 @@ pub fn ui() -> io::Result<()> {
     let mut failures = 0u32;
     let mut user: Option<String> = None;
     loop {
-        let users = sessions::users();
+        let mut users = sessions::users();
+        sessions::copy_avatars(&mut users, &ui);
         let sessions = sessions::sessions();
         if user
             .as_ref()
@@ -650,7 +651,8 @@ pub fn preview() -> io::Result<()> {
     }
     let me = sys::current_user()?;
     let runtime = sys::runtime_dir("hecate-greetd-preview")?;
-    let users = vec![sessions::user_entry(&me)];
+    let mut users = vec![sessions::user_entry(&me)];
+    sessions::copy_avatars(&mut users, &runtime);
     let sessions = sessions::sessions();
     let session = pick_session(&sessions, &me.name, &json!({}));
     let mut login = Login::new(greetd::Pretend);
