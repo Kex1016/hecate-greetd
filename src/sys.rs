@@ -1,8 +1,8 @@
 //! Small system helpers: paths, the passwd database, files.
 
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 unsafe extern "C" {
@@ -15,6 +15,13 @@ unsafe extern "C" {
 
 const PR_SET_PDEATHSIG: i32 = 1;
 const F_SETFD: i32 = 2;
+const O_NONBLOCK: i32 = 0o4000;
+/// The one open flag here that differs between the architectures we build for.
+const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") {
+    0o100000
+} else {
+    0o400000
+};
 
 /// In a child between fork and exec: make `fd` the child's `target`, open across the exec.
 pub fn hand_fd(fd: i32, target: i32) -> io::Result<()> {
@@ -217,13 +224,27 @@ pub fn write_json(path: &Path, value: &serde_json::Value, mode: u32) -> io::Resu
     write_atomic(path, text.as_bytes(), mode)
 }
 
-/// Read a JSON file no bigger than `limit` bytes, without following a symlink at `path`.
-pub fn read_json_limited(path: &Path, limit: u64) -> Option<serde_json::Value> {
-    let meta = fs::symlink_metadata(path).ok()?;
+/// A plain file no bigger than `limit` bytes, opened once: what is checked is what is read,
+/// whoever swaps the file at `path` meanwhile. Never follows a symlink there, never waits (a
+/// FIFO), and reads no more than `limit` even if the file grows.
+pub fn read_limited(path: &Path, limit: u64) -> Option<(fs::Metadata, Vec<u8>)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > limit {
         return None;
     }
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(limit + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= limit).then_some((meta, data))
+}
+
+/// [`read_limited`], as JSON.
+pub fn read_json_limited(path: &Path, limit: u64) -> Option<serde_json::Value> {
+    serde_json::from_slice(&read_limited(path, limit)?.1).ok()
 }
 
 /// A directory (not a symlink) owned by `uid`.

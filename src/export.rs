@@ -123,12 +123,13 @@ fn blobs_in(dir: &Path, uid: u32) -> Option<Value> {
     if !sys::is_owned_dir(dir, uid) {
         return None;
     }
-    let path = dir.join("blobs.json");
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.uid() != uid {
+    let (meta, data) = sys::read_limited(&dir.join("blobs.json"), MAX_BLOBS)?;
+    if meta.uid() != uid {
         return None;
     }
-    sys::read_json_limited(&path, MAX_BLOBS).filter(|v| v["outputs"].is_array())
+    serde_json::from_slice(&data)
+        .ok()
+        .filter(|v: &Value| v["outputs"].is_array())
 }
 
 // ---------------------------------------------------------------------------------------------
