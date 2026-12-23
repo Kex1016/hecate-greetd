@@ -1,5 +1,6 @@
 //! Login choices: who can log in and into what.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,7 +47,28 @@ pub fn users() -> Vec<User> {
     if allow.is_none() {
         list.sort_by_key(|p| p.uid);
     }
-    list.into_iter().map(user_entry).collect()
+    let mut users: Vec<User> = list.iter().map(|p| user_entry(p)).collect();
+    own_names(&mut users, &list);
+    users
+}
+
+/// Users pick the name they are shown by. One that is somebody else's here is not taken: the
+/// screen shows what /etc/passwd says instead.
+fn own_names(users: &mut [User], passwd: &[&Passwd]) {
+    let key = |name: &str| name.to_lowercase();
+    let taken: Vec<BTreeSet<String>> = passwd
+        .iter()
+        .map(|p| BTreeSet::from([key(&p.name), key(&p.display_name())]))
+        .collect();
+    let picked: Vec<String> = users.iter().map(|u| key(&u.display_name)).collect();
+    for (i, user) in users.iter_mut().enumerate() {
+        let theirs = passwd[i].display_name();
+        let clash = (0..picked.len())
+            .any(|j| j != i && (picked[j] == picked[i] || taken[j].contains(&picked[i])));
+        if clash {
+            user.display_name = theirs;
+        }
+    }
 }
 
 pub fn user_entry(p: &Passwd) -> User {
@@ -61,26 +83,36 @@ pub fn user_entry(p: &Passwd) -> User {
         .map(|p| p.display().to_string());
     User {
         name: p.name.clone(),
-        display_name: p.display_name(),
+        display_name: snap
+            .as_deref()
+            .and_then(|s| export::profile(s).name)
+            .unwrap_or_else(|| p.display_name()),
         uid: p.uid,
         avatar,
         shared: snap.is_some(),
     }
 }
 
-/// Give the login screen its own copies of the avatars, in `dir`: the file is opened once, so
+/// Give the login screen its own copies of the avatars, in `dir`, each as the `.face` of a
+/// directory (where the shell looks for a user's picture), which `avatar` then names: the file is opened once, so
 /// what was checked is what the screen loads, whatever its owner puts there afterwards. One that
 /// can't be read (not a plain file, too big) is left out.
 pub fn copy_avatars(users: &mut [User], dir: &Path) {
     for user in users {
+        let own = dir.join(format!("face-{}", user.uid));
+        let copy = own.join(".face");
         let Some(path) = user.avatar.take() else {
+            let _ = fs::remove_file(&copy);
             continue;
         };
-        let copy = dir.join(format!("avatar-{}", user.uid));
+        if let Err(e) = fs::create_dir_all(&own) {
+            crate::log(format!("making {}: {e}", own.display()));
+            continue;
+        }
         user.avatar = sys::read_limited(Path::new(&path), export::MAX_SMALL)
             .filter(|(_, data)| !data.is_empty())
             .and_then(|(_, data)| sys::write_atomic(&copy, &data, 0o600).ok())
-            .map(|()| copy.display().to_string());
+            .map(|()| own.display().to_string());
     }
 }
 
@@ -252,6 +284,50 @@ mod tests {
     }
 
     #[test]
+    fn nobody_is_shown_by_somebody_elses_name() {
+        let passwd = |name: &str, gecos: &str| Passwd {
+            name: name.into(),
+            uid: 1000,
+            gecos: gecos.into(),
+            home: PathBuf::new(),
+            shell: "/bin/sh".into(),
+        };
+        let list = [
+            passwd("cakes", "Cakes"),
+            passwd("guest", "Guest"),
+            passwd("third", ""),
+        ];
+        let list: Vec<&Passwd> = list.iter().collect();
+        let shown = |names: [&str; 3]| {
+            let mut users: Vec<User> = list.iter().map(|p| user_entry(p)).collect();
+            for (u, n) in users.iter_mut().zip(names) {
+                u.display_name = n.into();
+            }
+            own_names(&mut users, &list);
+            users
+                .into_iter()
+                .map(|u| u.display_name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(["The Baker", "Visitor", "third"]),
+            ["The Baker", "Visitor", "third"]
+        );
+        assert_eq!(
+            shown(["Cakes", "CAKES", "third"]),
+            ["Cakes", "Guest", "third"]
+        );
+        assert_eq!(
+            shown(["Cakes", "Guest", "guest"]),
+            ["Cakes", "Guest", "third"]
+        );
+        assert_eq!(
+            shown(["Same", "Same", "third"]),
+            ["Cakes", "Guest", "third"]
+        );
+    }
+
+    #[test]
     fn the_screen_gets_a_copy_of_the_avatar() {
         let dir = std::env::temp_dir().join(format!("hg-avatars-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -283,8 +359,13 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("secret"), &face).unwrap();
         let given = users[0].avatar.as_deref().unwrap();
         assert!(Path::new(given).starts_with(dir.join("ui")), "{given}");
-        assert_eq!(fs::read_to_string(given).unwrap(), "picture");
+        let copy = Path::new(given).join(".face");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "picture");
         assert!(users[1..].iter().all(|u| u.avatar.is_none()), "{users:?}");
+        // They took their picture away: so does the screen.
+        users[0].avatar = None;
+        copy_avatars(&mut users[..1], &dir.join("ui"));
+        assert!(!copy.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
