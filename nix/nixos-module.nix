@@ -256,6 +256,14 @@ in
 
     services.greetd = {
       enable = true;
+      # greetd up to 0.10.3 refuses an expired password instead of asking for a new one.
+      package = lib.mkIf (lib.versionOlder pkgs.greetd.version "0.10.4") (
+        lib.mkDefault (
+          pkgs.greetd.overrideAttrs (old: {
+            patches = old.patches or [ ] ++ [ ./greetd-expired-password.patch ];
+          })
+        )
+      );
       settings = {
         default_session = {
           command = "${session}";
