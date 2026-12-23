@@ -41,7 +41,13 @@ let
           ]
         ];
         # Nothing to launch from the login screen: no terminal, launcher or window binds.
+        # Only the screen zoom's keys, the same as in a session.
         default_binds = false;
+        binds = lib.mapAttrs (_: action: {
+          inherit action;
+          allow_when_locked = true;
+          allow_when_inhibited = true;
+        }) zoomKeys;
         xwayland.enable = false;
         general.background_color = "#191724";
         blur.enable = false;
@@ -64,6 +70,15 @@ let
         # session's first frame carries on from.
         splash.enable = false;
       };
+
+  # As in hecate's default binds (crates/hecate/src/config/defaults.rs).
+  zoomKeys = {
+    "Mod+Alt+8" = "toggle_zoom";
+    "Mod+Alt+Equal" = "zoom_in";
+    "Mod+Alt+Minus" = "zoom_out";
+    "Mod+Alt+WheelScrollUp" = "zoom_in";
+    "Mod+Alt+WheelScrollDown" = "zoom_out";
+  };
 
   shellSettingsFile = (pkgs.formats.json { }).generate "hecate-greetd-shell.json" cfg.shellSettings;
 
