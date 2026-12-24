@@ -1,7 +1,8 @@
 //! A user's export: what the login screen takes from them.
 //!
 //! The login screen looks the same for everyone: hecate's blobs and the haiiro kit. What comes
-//! along per user is their keyboard and monitor layout and their avatar. The greeter can't
+//! along per user is their keyboard and monitor layout, their accessibility settings, their
+//! name and their avatar. The greeter can't
 //! read home directories, so `hecate-greetd sync` (run by the user's shell) copies those into
 //! `<state>/users/<user>/`, a directory the user owns and the `greeter` group can read (setgid,
 //! created by the NixOS module):
@@ -13,6 +14,9 @@
 //!     .face                     avatar
 //!     compositor.json           hecate settings for the login screen (outputs, keyboard, ...)
 //!     outputs.toml              the output profiles Settings › displays keeps (see `outputs`)
+//!     accessibility.json        the shell's accessibility switches (text size, contrast)
+//!     profile.json              the name their shell shows them by, and what they set for the
+//!                               login screen itself
 //!     manifest.json
 //!   blobs.json                  where the session's hecate left its blobs, written by hecate
 //!                               itself (`background.blobs.save`) when it exits, which the
@@ -40,6 +44,17 @@ use crate::sys::{self, Passwd};
 /// as the greeter, so it never gets through.
 pub const COMPOSITOR_KEYS_DISPLAYS: &[&str] = &["outputs"];
 pub const COMPOSITOR_KEYS_INPUT: &[&str] = &["keyboard", "input", "cursor"];
+/// Zoom, colour filters and the key helpers. Shared whatever the two switches above say: who
+/// needs them needs them to log in.
+pub const COMPOSITOR_KEYS_ACCESSIBILITY: &[&str] = &["accessibility"];
+
+/// The shell's own accessibility settings in a snapshot.
+const ACCESSIBILITY_FILE: &str = "accessibility.json";
+
+/// The user's name and login screen settings in a snapshot.
+const PROFILE_FILE: &str = "profile.json";
+/// The longest name shown, in characters.
+const MAX_SHOWN_NAME: usize = 64;
 
 /// Also the largest avatar the login screen loads.
 pub const MAX_SMALL: u64 = 4 << 20;
@@ -106,6 +121,7 @@ pub fn compositor_fragment(snap: &Path) -> Value {
     let allowed: Vec<&str> = COMPOSITOR_KEYS_DISPLAYS
         .iter()
         .chain(COMPOSITOR_KEYS_INPUT)
+        .chain(COMPOSITOR_KEYS_ACCESSIBILITY)
         .copied()
         .collect();
     Value::Object(
@@ -113,6 +129,122 @@ pub fn compositor_fragment(snap: &Path) -> Value {
             .filter(|(k, v)| allowed.contains(&k.as_str()) && v.is_object())
             .collect(),
     )
+}
+
+/// The shell's accessibility settings in a snapshot, checked again.
+pub fn accessibility(snap: &Path) -> Map<String, Value> {
+    sys::read_json_limited(&snap.join(ACCESSIBILITY_FILE), 64 << 10)
+        .map(|v| switches(&v))
+        .unwrap_or_default()
+}
+
+/// The switches and choices of an accessibility section: booleans, numbers and short plain
+/// words. A path, a command or anything nested is not one.
+fn switches(section: &Value) -> Map<String, Value> {
+    let plain = |v: &Value| match v {
+        Value::Bool(_) | Value::Number(_) => true,
+        Value::String(s) => {
+            s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }
+        _ => false,
+    };
+    section
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| plain(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// What a user says about themself and the login screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Profile {
+    /// `profile.displayName` in the shell. /etc/passwd has a name too, but NixOS writes that
+    /// one over on every rebuild.
+    pub name: Option<String>,
+    /// `motion.reduced`.
+    pub reduced_motion: bool,
+    pub screen: ScreenPrefs,
+}
+
+/// The `greeter` settings that are about the login screen itself, where they are set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenPrefs {
+    /// `greeter.screenOff`: seconds without input before the monitors go off, 0 for never.
+    pub screen_off: Option<u32>,
+    /// `greeter.listUsers`: offer the users by name.
+    pub list_users: Option<bool>,
+}
+
+/// No sooner than this: the monitors must be on long enough to read the screen.
+const MIN_SCREEN_OFF: u64 = 30;
+const MAX_SCREEN_OFF: u64 = 24 * 3600;
+
+impl ScreenPrefs {
+    /// From a shell config.
+    pub fn read(config: &Value) -> ScreenPrefs {
+        let greeter = &config["greeter"];
+        ScreenPrefs {
+            screen_off: greeter["screenOff"].as_u64().map(|s| match s {
+                0 => 0,
+                s => s.clamp(MIN_SCREEN_OFF, MAX_SCREEN_OFF) as u32,
+            }),
+            list_users: greeter["listUsers"].as_bool(),
+        }
+    }
+}
+
+impl Profile {
+    /// From a shell config, or from the parts of one a snapshot keeps.
+    fn read(config: &Value) -> Profile {
+        Profile {
+            name: config["profile"]["displayName"]
+                .as_str()
+                .and_then(shown_name),
+            reduced_motion: config["motion"]["reduced"].as_bool().unwrap_or(false),
+            screen: ScreenPrefs::read(config),
+        }
+    }
+
+    /// The same parts, the way the shell's config has them.
+    fn write(&self) -> Value {
+        let mut out = json!({ "motion": { "reduced": self.reduced_motion } });
+        if let Some(name) = &self.name {
+            out["profile"] = json!({ "displayName": name });
+        }
+        if let Some(s) = self.screen.screen_off {
+            out["greeter"]["screenOff"] = json!(s);
+        }
+        if let Some(b) = self.screen.list_users {
+            out["greeter"]["listUsers"] = json!(b);
+        }
+        out
+    }
+}
+
+/// A name fit to show: one line, no control characters and none that turn the text around, not
+/// too long. `None` when nothing is left.
+fn shown_name(name: &str) -> Option<String> {
+    let clean: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(MAX_SHOWN_NAME)
+        .collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+/// The profile in a snapshot, checked again.
+pub fn profile(snap: &Path) -> Profile {
+    sys::read_json_limited(&snap.join(PROFILE_FILE), 64 << 10)
+        .map(|v| Profile::read(&v))
+        .unwrap_or_default()
 }
 
 /// Where the user's session left its blobs (hecate's `background.blobs.save`, pointed here by
@@ -204,6 +336,7 @@ pub fn sync() -> io::Result<Value> {
         if flag("input") {
             keys.extend(COMPOSITOR_KEYS_INPUT);
         }
+        keys.extend(COMPOSITOR_KEYS_ACCESSIBILITY);
         let compositor = match &running {
             Some(cfg) => pick(cfg, &keys),
             // Not in a hecate session (a TTY, ssh): keep what the last sync found.
@@ -212,6 +345,18 @@ pub fn sync() -> io::Result<Value> {
                 .unwrap_or_else(|| json!({})),
         };
         sys::write_json(&snap.join("compositor.json"), &compositor, 0o640)?;
+        let accessibility = shell_config
+            .get("accessibility")
+            .map(switches)
+            .unwrap_or_default();
+        sys::write_json(
+            &snap.join(ACCESSIBILITY_FILE),
+            &Value::Object(accessibility),
+            0o640,
+        )?;
+
+        let profile = Profile::read(&shell_config);
+        sys::write_json(&snap.join(PROFILE_FILE), &profile.write(), 0o640)?;
 
         // The profiles Settings › displays keeps, so the login screen lays out the same
         // monitors the same way, by make and serial rather than by port.
@@ -237,6 +382,7 @@ pub fn sync() -> io::Result<Value> {
             "synced_at": secs,
             "files": u32::from(avatar),
             "avatar": avatar,
+            "name": profile.name,
             "outputs": outputs,
             "profiles": profiles,
             "keyboard": compositor.get("keyboard").and_then(|k| k.get("layout")).cloned().unwrap_or(Value::Null),
@@ -369,6 +515,69 @@ mod tests {
             out,
             json!({ "outputs": { "DP-1": { "mode": "1920x1080@60" } }, "keyboard": { "layout": "hu" } })
         );
+    }
+
+    #[test]
+    fn takes_accessibility_switches_only() {
+        let section = json!({
+            "textSize": "larger",
+            "strongerContrast": true,
+            "delay": 300,
+            "command": "rm -rf /",
+            "path": "/etc/shadow",
+            "nested": { "textSize": "large" },
+            "list": [1]
+        });
+        assert_eq!(
+            Value::Object(switches(&section)),
+            json!({ "textSize": "larger", "strongerContrast": true, "delay": 300 })
+        );
+        assert!(switches(&json!("larger")).is_empty());
+
+        let tmp = std::env::temp_dir().join(format!("hg-access-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(accessibility(&tmp).is_empty());
+        fs::write(tmp.join(ACCESSIBILITY_FILE), section.to_string()).unwrap();
+        assert_eq!(accessibility(&tmp).len(), 3);
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_profile_survives_the_way_and_is_checked_on_both_ends() {
+        let config = json!({
+            "profile": { "displayName": "  Cake\u{202e}s\n " , "email": "x" },
+            "motion": { "reduced": true },
+            "greeter": { "screenOff": 5, "listUsers": false, "share": true }
+        });
+        let profile = Profile::read(&config);
+        assert_eq!(
+            profile,
+            Profile {
+                name: Some("Cakes".into()),
+                reduced_motion: true,
+                screen: ScreenPrefs {
+                    screen_off: Some(30),
+                    list_users: Some(false)
+                }
+            }
+        );
+        assert_eq!(Profile::read(&profile.write()), profile);
+        assert!(!profile.write().to_string().contains("email"));
+        for nothing in [
+            json!({}),
+            json!([]),
+            json!({ "profile": 3, "greeter": "no" }),
+        ] {
+            assert_eq!(Profile::read(&nothing), Profile::default());
+        }
+        assert_eq!(
+            Profile::read(&Profile::default().write()),
+            Profile::default()
+        );
+        let never = ScreenPrefs::read(&json!({ "greeter": { "screenOff": 0 } }));
+        assert_eq!(never.screen_off, Some(0));
+        assert_eq!(shown_name(&"a".repeat(500)).unwrap().len(), 64);
+        assert_eq!(shown_name(" \t\u{200f}"), None);
     }
 
     #[test]

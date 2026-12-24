@@ -15,7 +15,7 @@
 //! (`background.blobs.save`), and the session's hecate carries on from there with its first
 //! frame. The screen never quits by itself: it goes with the compositor.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -26,9 +26,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::export;
+use crate::access::{Access, Switches, merged};
+use crate::export::{self, ScreenPrefs};
 use crate::greetd::{self, Greetd};
 use crate::link::{self, Choices, Down, Heard, SessionChoice, Up, UserChoice};
 use crate::login::{Login, Out};
@@ -76,9 +77,13 @@ fn save_state(state: &Value) {
     }
 }
 
-/// Remember the login's choice for next time, and that a session ran this boot.
-fn remember_login(state: &mut Value, user: &str, session: &str) {
+/// Remember the login's choice for next time, and that a session ran this boot. `shown` is
+/// whether the screen offers this user: next time it opens on the last one it did.
+fn remember_login(state: &mut Value, user: &str, session: &str, shown: bool) {
     state["last_user"] = json!(user);
+    if shown {
+        state["last_shown_user"] = json!(user);
+    }
     if !state["sessions"].is_object() {
         state["sessions"] = json!({});
     }
@@ -119,10 +124,11 @@ fn pick_user(users: &[User], runtime: &Path, state: &Value) -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|n| known(n))
         .or_else(|| {
-            state["last_user"]
-                .as_str()
+            ["last_user", "last_shown_user"]
+                .iter()
+                .filter_map(|k| state[*k].as_str())
+                .find(|n| known(n))
                 .map(String::from)
-                .filter(|n| known(n))
         })
         .or_else(|| {
             std::env::var("HECATE_GREETD_DEFAULT_USER")
@@ -218,27 +224,113 @@ fn write_user_profiles(runtime: &Path, file: Option<crate::outputs::StateFile>) 
     keep
 }
 
+/// The latest snapshot of a user's export.
+fn snapshot_of(user: Option<&str>) -> Option<PathBuf> {
+    user.and_then(|name| sys::read_passwd().into_iter().find(|p| p.name == name))
+        .as_ref()
+        .and_then(export::snapshot)
+}
+
+/// The accessibility settings a user shares, or the system has on for everyone.
+fn access_of(user: Option<&str>) -> Access {
+    let shell = system_settings();
+    let system = Access::of_user(
+        &system_compositor(),
+        shell["accessibility"].as_object().unwrap_or(&Map::new()),
+        shell["motion"]["reduced"].as_bool().unwrap_or(false),
+    );
+    snapshot_of(user)
+        .map(|snap| {
+            Access::of_user(
+                &export::compositor_fragment(&snap),
+                &export::accessibility(&snap),
+                export::profile(&snap).reduced_motion,
+            )
+        })
+        .unwrap_or_default()
+        .or(system)
+}
+
+/// What goes over the login screen's own shell settings: the selected user's accessibility
+/// section with the list's switches, and when the monitors go off. Nothing locks or suspends
+/// here, there is nobody's session to keep.
+fn shell_overlay(theirs: Map<String, Value>, access: Access, screen: &Screen) -> Value {
+    let mut own = json!({
+        "hyprland": { "idle": {
+            "lock": 0,
+            "suspend": 0,
+            "screenOff": screen.off_after,
+            "lockedScreenOff": screen.off_after,
+        } }
+    });
+    own["accessibility"] = Value::Object(theirs);
+    access.to_shell(&mut own);
+    own
+}
+
+/// The shell reads its config file again when it changes.
+fn write_shell_overlay(ui: &Path, user: Option<&str>, access: Access, screen: &Screen) {
+    let theirs = snapshot_of(user)
+        .map(|snap| export::accessibility(&snap))
+        .unwrap_or_default();
+    let overlay = shell_overlay(theirs, access, screen);
+    if let Err(e) = sys::write_json(&ui.join(OVERLAY_FILE), &overlay, 0o600)
+        .and_then(|()| prepare_home(ui).map(drop))
+    {
+        log(format!("writing the login screen's settings: {e}"));
+    }
+}
+
+/// How the login screen itself behaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Screen {
+    /// Seconds without input before the monitors go off; 0 is never.
+    off_after: u32,
+    /// Offer the users by name.
+    list_users: bool,
+}
+
+/// How long the login screen lights an empty room.
+const SCREEN_OFF: u32 = 5 * 60;
+
+impl Screen {
+    /// `system` is what `shellSettings` says, `user` what the one it opens on set. Users are
+    /// only listed if neither says no.
+    fn new(system: ScreenPrefs, user: ScreenPrefs) -> Screen {
+        Screen {
+            off_after: user.screen_off.or(system.screen_off).unwrap_or(SCREEN_OFF),
+            list_users: system.list_users != Some(false) && user.list_users != Some(false),
+        }
+    }
+
+    fn for_user(user: Option<&str>) -> Screen {
+        let theirs = snapshot_of(user)
+            .map(|snap| export::profile(&snap).screen)
+            .unwrap_or_default();
+        Screen::new(ScreenPrefs::read(&system_settings()), theirs)
+    }
+}
+
 /// The selected user's keyboard and monitor layout, checked by `hecate validate` before hecate
-/// sees it. Returns whether `user.json` changed.
-fn write_user_compositor(runtime: &Path, user: Option<&str>) -> bool {
-    let passwd = user.and_then(|name| sys::read_passwd().into_iter().find(|p| p.name == name));
-    let snap = passwd.as_ref().and_then(export::snapshot);
+/// sees it, with the accessibility list's switches over theirs. Returns whether `user.json`
+/// changed.
+fn write_user_compositor(runtime: &Path, user: Option<&str>, access: Access) -> bool {
+    let snap = snapshot_of(user);
     let fragment = snap
         .as_ref()
         .map(|snap| export::compositor_fragment(snap))
         .unwrap_or_else(|| json!({}));
     let profiles = write_user_profiles(runtime, snap.as_deref().and_then(export::output_profiles));
+    let base = system_compositor();
+    let finish = |mut fragment: Value| {
+        access.to_compositor(&mut fragment, &base);
+        with_own_settings(fragment, runtime, profiles.as_deref())
+    };
     let path = runtime.join("user.json");
     let old = fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    if old
-        == Some(with_own_settings(
-            fragment.clone(),
-            runtime,
-            profiles.as_deref(),
-        ))
-    {
+    if old == Some(finish(fragment.clone())) {
         return false;
     }
     let candidate = runtime.join("ui/user.check.json");
@@ -262,7 +354,7 @@ fn write_user_compositor(runtime: &Path, user: Option<&str>) -> bool {
         }
         let _ = fs::remove_file(&candidate);
     }
-    let checked = with_own_settings(checked, runtime, profiles.as_deref());
+    let checked = finish(checked);
     if old.as_ref() == Some(&checked) {
         return false;
     }
@@ -285,7 +377,9 @@ pub fn session(extra_args: &[String]) -> io::Result<()> {
     let state = load_state();
     let user = pick_user(&users, &ui, &state);
     let resumed = prepare_resume(&runtime, &state);
-    write_user_compositor(&runtime, user.as_deref());
+    let mut switches = Switches::new(Access::from_state(&state));
+    switches.pick(access_of(user.as_deref()));
+    write_user_compositor(&runtime, user.as_deref(), switches.now);
     if let Some(u) = &user {
         fs::write(ui.join("next-user"), u)?;
     }
@@ -341,17 +435,36 @@ struct UiEnd {
     launched: Option<(String, String)>,
 }
 
+/// [`shell_overlay`], kept in the UI's directory.
+const OVERLAY_FILE: &str = "shell-overlay.json";
+
+/// The NixOS module's `shellSettings`.
+fn system_settings() -> Value {
+    std::env::var_os("HECATE_GREETD_SHELL_CONFIG")
+        .and_then(|path| sys::read_json_limited(Path::new(&path), 1 << 20))
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// The NixOS module's `settings`, which `user.json` goes over.
+fn system_compositor() -> Value {
+    std::env::var_os("HECATE_GREETD_BASE_CONFIG")
+        .and_then(|path| sys::read_json_limited(Path::new(&path), 1 << 20))
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
 /// The shell's home for the login screen: the same for every user, so nothing of theirs is in
 /// it. Its settings are the shell's defaults, or `HECATE_GREETD_SHELL_CONFIG` (the NixOS
-/// module's `shellSettings`).
+/// module's `shellSettings`), with [`shell_overlay`] on top.
 fn prepare_home(runtime: &Path) -> io::Result<PathBuf> {
     let home = runtime.join("home");
     let config_dir = home.join(".config/illogical-impulse");
     fs::create_dir_all(&config_dir)?;
-    let settings = std::env::var_os("HECATE_GREETD_SHELL_CONFIG")
-        .and_then(|path| sys::read_json_limited(Path::new(&path), 1 << 20))
+    let overlay = sys::read_json_limited(&runtime.join(OVERLAY_FILE), 64 << 10)
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
+    let settings = merged(system_settings(), overlay);
     sys::write_json(&config_dir.join("config.json"), &settings, 0o600)?;
     for d in [".local/state", ".cache", ".local/share"] {
         fs::create_dir_all(home.join(d))?;
@@ -401,7 +514,8 @@ fn spawn_ui(run: &UiRun) -> io::Result<(Child, UnixStream)> {
 }
 
 /// Run the login screen once: give it `choices`, do the greetd requests it asks for through
-/// `login`, and say what greetd answered. `on_select` hears of another user being picked and
+/// `login`, and say what greetd answered. `on_change` hears of another user being picked and of
+/// the accessibility list being changed, and says what the list is to show then;
 /// `on_launch`, once, of greetd having started a session, while the screen still runs: the
 /// screen never quits for a login, hecate exiting takes it down.
 fn run_ui<G: Greetd>(
@@ -409,7 +523,7 @@ fn run_ui<G: Greetd>(
     login: &mut Login<G>,
     choices: Choices,
     sessions: &[sessions::Session],
-    mut on_select: impl FnMut(&str),
+    mut on_change: impl FnMut(&Up) -> Option<Access>,
     mut on_launch: impl FnMut(&str, &str),
 ) -> io::Result<UiEnd> {
     let (mut child, mut stream) = spawn_ui(run)?;
@@ -435,8 +549,12 @@ fn run_ui<G: Greetd>(
         }
         match rx.recv_timeout(Duration::from_millis(10)) {
             Ok(Heard::Up(up)) => {
-                if let Up::Select { user } = &up {
-                    on_select(user);
+                if matches!(up, Up::Select { .. } | Up::Access(_)) {
+                    if let Some(access) = on_change(&up)
+                        && let Err(e) = link::send(&mut stream, &Down::Access(access))
+                    {
+                        log(format!("telling the login screen: {e}"));
+                    }
                     continue;
                 }
                 for out in login.handle(up, sessions) {
@@ -485,21 +603,28 @@ fn run_ui<G: Greetd>(
 /// once; greetd SIGTERMs the greeter 5 s after the session started).
 const HANDOVER_GRACE: Duration = Duration::from_secs(3);
 
+/// What the screen starts with. Without a user list it isn't told a single name, nor what
+/// anyone logged into last.
 fn choices(
     users: &[User],
     sessions: &[sessions::Session],
     user: Option<&str>,
-    session: Option<&str>,
-    last: BTreeMap<String, String>,
+    state: &Value,
+    screen: &Screen,
+    access: Access,
 ) -> Choices {
+    let shown: &[User] = if screen.list_users { users } else { &[] };
+    let user = user.filter(|_| screen.list_users);
     Choices {
-        users: users
+        users: shown
             .iter()
             .map(|u| UserChoice {
                 name: u.name.clone(),
                 display_name: u.display_name.clone(),
+                picture: u.avatar.clone(),
             })
             .collect(),
+        list_users: screen.list_users,
         sessions: sessions
             .iter()
             .map(|s| SessionChoice {
@@ -508,8 +633,13 @@ fn choices(
             })
             .collect(),
         user: user.map(String::from),
-        session: session.map(String::from),
-        last_sessions: last,
+        session: pick_session(sessions, user.unwrap_or_default(), state),
+        // What each user logged into last, for when the screen switches to them.
+        last_sessions: shown
+            .iter()
+            .filter_map(|u| Some((u.name.clone(), pick_session(sessions, &u.name, state)?)))
+            .collect(),
+        access,
     }
 }
 
@@ -534,9 +664,11 @@ pub fn ui() -> io::Result<()> {
     let in_compositor = std::env::var_os("HECATE_SOCKET").is_some();
     let mut login = Login::new(greetd::Client::from_env()?);
 
-    let mut state = load_state();
+    // Shared by the two things that change it while the screen is up.
+    let state = RefCell::new(load_state());
     let mut failures = 0u32;
     let mut user: Option<String> = None;
+    let mut switches = Switches::new(Access::from_state(&state.borrow()));
     loop {
         let mut users = sessions::users();
         sessions::copy_avatars(&mut users, &ui);
@@ -545,18 +677,13 @@ pub fn ui() -> io::Result<()> {
             .as_ref()
             .is_none_or(|u| !users.iter().any(|x| &x.name == u))
         {
-            user = pick_user(&users, &ui, &state);
+            user = pick_user(&users, &ui, &state.borrow());
+            switches.pick(access_of(user.as_deref()));
         }
-        let session = user
-            .as_deref()
-            .and_then(|u| pick_session(&sessions, u, &state));
-        // What each user logged into last, for when the screen switches to them.
-        let last: BTreeMap<String, String> = users
-            .iter()
-            .filter_map(|u| Some((u.name.clone(), pick_session(&sessions, &u.name, &state)?)))
-            .collect();
+        let screen = Screen::for_user(user.as_deref());
 
-        if write_user_compositor(&runtime, user.as_deref()) && in_compositor {
+        write_shell_overlay(&ui, user.as_deref(), switches.now, &screen);
+        if write_user_compositor(&runtime, user.as_deref(), switches.now) && in_compositor {
             // Apply the layout before the screen maps its surfaces.
             hecate_msg(&["reload"]);
         }
@@ -566,7 +693,16 @@ pub fn ui() -> io::Result<()> {
             log("the login screen keeps failing: drawing it on the CPU");
         }
         let started = Instant::now();
-        let choices = choices(&users, &sessions, user.as_deref(), session.as_deref(), last);
+        let choices = choices(
+            &users,
+            &sessions,
+            user.as_deref(),
+            &state.borrow(),
+            &screen,
+            switches.now,
+        );
+        let shown: Vec<String> = choices.users.iter().map(|u| u.name.clone()).collect();
+        login.show(shown.iter().cloned());
         let end = run_ui(
             &UiRun {
                 shell: &shell,
@@ -577,20 +713,39 @@ pub fn ui() -> io::Result<()> {
             &mut login,
             choices,
             &sessions,
-            |name| {
-                if user.as_deref() == Some(name) || !users.iter().any(|u| u.name == name) {
-                    return;
+            |change| {
+                match change {
+                    // Their keyboard and monitors, while the screen stays up.
+                    Up::Select { user: name } => {
+                        let known = screen.list_users && users.iter().any(|u| &u.name == name);
+                        if user.as_ref() == Some(name) || !known {
+                            return None;
+                        }
+                        user = Some(name.clone());
+                        switches.pick(access_of(Some(name)));
+                    }
+                    Up::Access(wanted) => {
+                        let mut state = state.borrow_mut();
+                        state["accessibility"] = json!(switches.change(*wanted));
+                        save_state(&state);
+                    }
+                    _ => return None,
                 }
-                // Their keyboard and monitors, while the screen stays up.
-                user = Some(name.to_string());
-                if write_user_compositor(&runtime, Some(name)) && in_compositor {
+                write_shell_overlay(&ui, user.as_deref(), switches.now, &screen);
+                if write_user_compositor(&runtime, user.as_deref(), switches.now) && in_compositor {
                     hecate_msg(&["reload"]);
                 }
+                Some(switches.now)
             },
             |who, what| {
                 // greetd has the session and starts it once hecate is gone. Remember the
                 // login first: this process goes down with hecate too, or soon after.
-                remember_login(&mut state, who, what);
+                remember_login(
+                    &mut state.borrow_mut(),
+                    who,
+                    what,
+                    shown.iter().any(|u| u == who),
+                );
                 log(format!(
                     "logging in after {:.1} s, telling hecate to exit",
                     started.elapsed().as_secs_f64()
@@ -653,9 +808,13 @@ pub fn preview() -> io::Result<()> {
     let runtime = sys::runtime_dir("hecate-greetd-preview")?;
     let mut users = vec![sessions::user_entry(&me)];
     sessions::copy_avatars(&mut users, &runtime);
+    let screen = Screen::for_user(Some(&me.name));
+    let mut switches = Switches::default();
+    switches.pick(access_of(Some(&me.name)));
+    write_shell_overlay(&runtime, Some(&me.name), switches.now, &screen);
     let sessions = sessions::sessions();
-    let session = pick_session(&sessions, &me.name, &json!({}));
     let mut login = Login::new(greetd::Pretend);
+    login.show([me.name.as_str()]);
     run_ui(
         &UiRun {
             shell: &sys::shell_bin(),
@@ -668,11 +827,19 @@ pub fn preview() -> io::Result<()> {
             &users,
             &sessions,
             Some(&me.name),
-            session.as_deref(),
-            BTreeMap::new(),
+            &json!({}),
+            &screen,
+            switches.now,
         ),
         &sessions,
-        |_| {},
+        |change| {
+            // Only the shell's half shows here: this hecate is your session's.
+            if let Up::Access(wanted) = change {
+                switches.change(*wanted);
+                write_shell_overlay(&runtime, Some(&me.name), switches.now, &screen);
+            }
+            None
+        },
         |_, _| {},
     )?;
     Ok(())
@@ -697,6 +864,126 @@ mod tests {
         assert!(!prepare_resume(&runtime, &json!({ "last_user": "root" })));
         assert!(!resume_file(&runtime).exists(), "a stale copy is gone");
         fs::remove_dir_all(&runtime).unwrap();
+    }
+
+    const SCREEN: Screen = Screen {
+        off_after: 300,
+        list_users: true,
+    };
+
+    #[test]
+    fn the_users_accessibility_goes_over_the_screens_own_settings() {
+        let base = json!({ "accessibility": { "textSize": "large", "other": 1 }, "bar": {}, "hyprland": { "idle": { "lock": 60 }, "x": 1 } });
+        let theirs = json!({ "textSize": "larger", "theirs": 2 });
+        let access = Access::of_user(&json!({}), theirs.as_object().unwrap(), false);
+        assert_eq!(
+            merged(
+                base,
+                shell_overlay(theirs.as_object().unwrap().clone(), access, &SCREEN)
+            ),
+            json!({
+                "accessibility": { "textSize": "larger", "strongerContrast": false, "other": 1, "theirs": 2 },
+                "motion": { "reduced": false },
+                "bar": {},
+                "hyprland": {
+                    "idle": { "lock": 0, "suspend": 0, "screenOff": 300, "lockedScreenOff": 300 },
+                    "x": 1
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn the_screens_own_settings_come_from_the_system_and_the_user() {
+        let prefs = |screen_off, list_users| ScreenPrefs {
+            screen_off,
+            list_users,
+        };
+        let none = prefs(None, None);
+        assert_eq!(Screen::new(none, none), SCREEN);
+        assert_eq!(
+            Screen::new(prefs(Some(60), None), prefs(Some(0), None)).off_after,
+            0,
+            "the user's time wins, never included"
+        );
+        assert_eq!(Screen::new(prefs(Some(60), None), none).off_after, 60);
+        // Either can take the list away, neither can give it back.
+        for (system, user, list) in [
+            (Some(true), Some(false), false),
+            (Some(false), Some(true), false),
+            (Some(true), None, true),
+        ] {
+            assert_eq!(
+                Screen::new(prefs(None, system), prefs(None, user)).list_users,
+                list
+            );
+        }
+    }
+
+    fn user(name: &str) -> User {
+        User {
+            name: name.into(),
+            display_name: name.to_uppercase(),
+            uid: 1000,
+            avatar: Some(format!("/run/ui/{name}")),
+            shared: true,
+        }
+    }
+
+    fn hecate_session(id: &str) -> sessions::Session {
+        sessions::Session {
+            id: id.into(),
+            name: id.into(),
+            comment: String::new(),
+            exec: vec![id.into()],
+            desktop_names: vec![],
+        }
+    }
+
+    #[test]
+    fn without_a_user_list_the_screen_is_told_no_names() {
+        let users = [user("cakes"), user("guest")];
+        let sessions = [hecate_session("plasma"), hecate_session("hecate")];
+        let state = json!({ "last_user": "cakes", "sessions": { "cakes": "plasma" } });
+        let of = |list_users| {
+            choices(
+                &users,
+                &sessions,
+                Some("cakes"),
+                &state,
+                &Screen {
+                    list_users,
+                    ..SCREEN
+                },
+                Access::default(),
+            )
+        };
+        let listed = of(true);
+        assert_eq!(listed.users.len(), 2);
+        assert_eq!(listed.user.as_deref(), Some("cakes"));
+        assert_eq!(listed.session.as_deref(), Some("plasma"));
+        assert_eq!(listed.users[0].picture.as_deref(), Some("/run/ui/cakes"));
+
+        let hidden = of(false);
+        assert!(!hidden.list_users);
+        assert_eq!(hidden.session.as_deref(), Some("hecate"));
+        let said = serde_json::to_string(&hidden).unwrap();
+        assert!(!said.contains("cakes") && !said.contains("guest"), "{said}");
+    }
+
+    #[test]
+    fn the_screen_opens_on_the_last_user_it_shows() {
+        let dir = std::env::temp_dir().join(format!("hg-pick-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let users = [user("cakes"), user("guest")];
+        let mut state = json!({});
+        remember_login(&mut state, "guest", "hecate", true);
+        assert_eq!(pick_user(&users, &dir, &state).as_deref(), Some("guest"));
+        // Somebody it doesn't list logged in after that.
+        remember_login(&mut state, "admin", "hecate", false);
+        assert_eq!(state["last_user"], "admin", "whose blobs are on screen");
+        assert_eq!(pick_user(&users, &dir, &state).as_deref(), Some("guest"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -755,6 +1042,9 @@ printf '%s\n' "${GREETD_SOCK-unset}" > "$HOME/greetd-sock"
 read -r choices <&3
 printf '%s\n' "$choices" > "$HOME/choices"
 echo '{"type":"select","user":"guest"}' >&3
+read -r access <&3
+printf '%s\n' "$access" > "$HOME/access"
+echo '{"type":"access","zoom":true,"color_filter":"grey"}' >&3
 echo '{"type":"start","id":1,"user":"cakes"}' >&3
 read -r prompt <&3
 printf '%s\n' "$prompt" > "$HOME/prompt"
@@ -791,7 +1081,8 @@ exec sleep 30
         // SAFETY: no other test in this crate reads or writes this variable.
         unsafe { std::env::set_var("GREETD_SOCK", "/run/greetd-test.sock") };
         let mut login = Login::new(greetd::Pretend);
-        let mut selected = Vec::new();
+        login.show(["cakes"]);
+        let mut changes = Vec::new();
         let mut launches = Vec::new();
         let started = Instant::now();
         let end = run_ui(
@@ -806,15 +1097,34 @@ exec sleep 30
                 &users,
                 &sessions,
                 Some("cakes"),
-                Some("hecate"),
-                BTreeMap::new(),
+                &json!({}),
+                &SCREEN,
+                Access::default(),
             ),
             &sessions,
-            |u| selected.push(u.to_owned()),
+            |up| {
+                changes.push(up.clone());
+                matches!(up, Up::Select { .. }).then(|| Access {
+                    sticky_keys: true,
+                    ..Access::default()
+                })
+            },
             |u, s| launches.push((u.to_owned(), s.to_owned())),
         )
         .unwrap();
-        assert_eq!(selected, ["guest"]);
+        assert_eq!(
+            changes,
+            [
+                Up::Select {
+                    user: "guest".into()
+                },
+                Up::Access(Access {
+                    zoom: true,
+                    color_filter: crate::access::Filter::Grey,
+                    ..Access::default()
+                })
+            ]
+        );
         assert_eq!(launches, [("cakes".to_owned(), "hecate".to_owned())]);
         assert_eq!(end.launched, Some(("cakes".into(), "hecate".into())));
         assert!(login.launched());
@@ -833,6 +1143,11 @@ exec sleep 30
             serde_json::from_str(&fs::read_to_string(home.join("choices")).unwrap()).unwrap();
         assert_eq!(choices["type"], "choices");
         assert_eq!(choices["users"][0]["display_name"], "Cakes");
+        assert_eq!(choices["access"]["text_size"], "normal");
+        let access: Value =
+            serde_json::from_str(&fs::read_to_string(home.join("access")).unwrap()).unwrap();
+        assert_eq!(access["type"], "access");
+        assert_eq!(access["sticky_keys"], true);
         let prompt: Value =
             serde_json::from_str(&fs::read_to_string(home.join("prompt")).unwrap()).unwrap();
         assert_eq!(

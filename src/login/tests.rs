@@ -19,6 +19,10 @@ enum Account {
     Open,
     /// A fingerprint notice, then a password, then a one-time code.
     TwoStep(&'static str, &'static str),
+    /// Refused with greetd's own words once the password is in, whatever it is.
+    Closed,
+    /// The right password, but it has expired: the new one is asked for twice.
+    Expired(&'static str),
 }
 
 /// Requests as greetd saw them (passwords as `<answer>` unless `keep` is on).
@@ -81,7 +85,9 @@ fn serve(fake: Fake, mut stream: UnixStream, seen: Seen) {
                                     s.authenticated = true;
                                     json!({ "type": "success" })
                                 }
-                                Account::Password(_) => ask("secret", "Password: "),
+                                Account::Password(_) | Account::Closed | Account::Expired(_) => {
+                                    ask("secret", "Password: ")
+                                }
                                 Account::TwoStep(..) => {
                                     ask("info", "Place your finger on the reader")
                                 }
@@ -109,6 +115,21 @@ fn serve(fake: Fake, mut stream: UnixStream, seen: Seen) {
                         (Account::TwoStep(_, code), 3, Some(a)) if a == code => {
                             s.authenticated = true;
                             json!({ "type": "success" })
+                        }
+                        (Account::Closed, 1, Some(_)) => {
+                            error("error", "pam_acct_mgmt: AUTHTOK_EXPIRED")
+                        }
+                        (Account::Expired(pw), 1, Some(a)) if a == pw => {
+                            ask("error", "You are required to change your password.")
+                        }
+                        (Account::Expired(_), 2, None) => ask("secret", "New password: "),
+                        (Account::Expired(_), 3, Some(_)) => ask("secret", "Retype new password: "),
+                        (Account::Expired(_), 4, Some("new")) => {
+                            s.authenticated = true;
+                            json!({ "type": "success" })
+                        }
+                        (Account::Expired(_), 4, Some(_)) => {
+                            error("error", "pam_chauthtok: AUTHTOK_ERR")
                         }
                         _ => error("auth_error", "pam_authenticate: AUTH_ERR"),
                     };
@@ -141,7 +162,10 @@ fn rig(fake: Fake) -> (Login<Client<UnixStream>>, Seen, JoinHandle<()>) {
     let seen: Seen = Arc::default();
     let s = seen.clone();
     let handle = std::thread::spawn(move || serve(fake, theirs, s));
-    (Login::new(Client::new(ours)), seen, handle)
+    let mut login = Login::new(Client::new(ours));
+    login.fail_after = Duration::from_millis(60);
+    login.show(["cakes", "guest", "otp", "nobody", "closed", "expired"]);
+    (login, seen, handle)
 }
 
 fn accounts() -> Fake {
@@ -150,6 +174,8 @@ fn accounts() -> Fake {
             ("cakes", Account::Password("right")),
             ("guest", Account::Open),
             ("otp", Account::TwoStep("right", "123456")),
+            ("closed", Account::Closed),
+            ("expired", Account::Expired("right")),
         ],
         slow_cancel: Duration::ZERO,
         hang_up_after: None,
@@ -459,4 +485,140 @@ fn answers_never_show_in_debug_output() {
         response: Some("hunter2".into()),
     };
     assert!(!format!("{req:?}").contains("hunter2"));
+}
+
+fn failure(id: u64, text: &str) -> Out {
+    say(Down::Failure {
+        id,
+        text: text.into(),
+    })
+}
+
+/// `user` typed on a screen that shows nobody, then `password`: what the screen hears, and how
+/// long the answer took.
+fn typed(user: &str, password: &str) -> (Vec<Out>, Vec<Out>, Duration) {
+    let (mut login, _, _) = rig(accounts());
+    login.show([""; 0]);
+    let s = sessions();
+    let asked = login.handle(start(1, user), &s);
+    let at = std::time::Instant::now();
+    let said = login.handle(answer(1, password), &s);
+    (asked, said, at.elapsed())
+}
+
+#[test]
+fn a_typed_name_gets_the_same_answers_whether_it_exists_or_not() {
+    // A wrong password, a name nobody has, a closed account, one with a notice before the
+    // question: the same question, the same answer, and never sooner than the wait.
+    for user in ["cakes", "stranger", "closed", "otp", "with\0nul"] {
+        let (asked, said, took) = typed(user, "wrong");
+        assert_eq!(asked, vec![prompt(1)], "{user:?}");
+        assert_eq!(said, vec![failure(1, "")], "{user:?}");
+        assert!(took >= Duration::from_millis(60), "{user:?}: {took:?}");
+    }
+}
+
+#[test]
+fn a_typed_name_with_the_right_password_logs_in() {
+    let (_, said, _) = typed("cakes", "right");
+    assert_eq!(said, vec![say(Down::Success { id: 1 })]);
+}
+
+#[test]
+fn a_name_nobody_can_have_never_reaches_greetd() {
+    let long = "a".repeat(300);
+    for user in ["with\0nul", "new\nline", long.as_str(), ""] {
+        let (mut login, seen, _) = rig(accounts());
+        login.show([""; 0]);
+        let s = sessions();
+        assert_eq!(login.handle(start(1, user), &s), vec![prompt(1)]);
+        assert_eq!(login.handle(answer(1, "right"), &s), vec![failure(1, "")]);
+        assert!(types(&seen).is_empty(), "{user:?}");
+        // and the next conversation is a real one
+        assert_eq!(login.handle(start(2, "cakes"), &s), vec![prompt(2)]);
+        assert_eq!(
+            login.handle(answer(2, "right"), &s),
+            vec![say(Down::Success { id: 2 })]
+        );
+    }
+}
+
+#[test]
+fn a_typed_name_hears_the_notices_once_its_password_was_right() {
+    let (_, said, _) = typed("otp", "right");
+    assert_eq!(
+        said,
+        vec![
+            say(Down::Info {
+                id: 1,
+                text: "Place your finger on the reader".into()
+            }),
+            say(Down::Prompt {
+                id: 1,
+                text: "Verification code: ".into(),
+                secret: false
+            })
+        ]
+    );
+}
+
+#[test]
+fn an_expired_password_is_changed_on_the_way_in() {
+    let (mut login, _, _) = rig(accounts());
+    let s = sessions();
+    let ask = |text: &str| {
+        say(Down::Prompt {
+            id: 1,
+            text: text.into(),
+            secret: true,
+        })
+    };
+    login.handle(start(1, "expired"), &s);
+    assert_eq!(
+        login.handle(answer(1, "right"), &s),
+        vec![
+            say(Down::Error {
+                id: 1,
+                text: "You are required to change your password.".into()
+            }),
+            ask("New password: ")
+        ]
+    );
+    assert_eq!(
+        login.handle(answer(1, "new"), &s),
+        vec![ask("Retype new password: ")]
+    );
+    assert_eq!(
+        login.handle(answer(1, "new"), &s),
+        vec![say(Down::Success { id: 1 })]
+    );
+}
+
+#[test]
+fn an_expired_password_that_was_not_changed_opens_nothing() {
+    for shown in [true, false] {
+        let (mut login, seen, _) = rig(accounts());
+        if !shown {
+            login.show([""; 0]);
+        }
+        let s = sessions();
+        login.handle(start(1, "expired"), &s);
+        login.handle(answer(1, "right"), &s);
+        login.handle(answer(1, "new"), &s);
+        assert_eq!(
+            login.handle(answer(1, "other"), &s),
+            vec![failure(1, NOT_CHANGED)]
+        );
+        // A launch now is out of turn, as it is after leaving half-way.
+        let launch = |id| Up::Launch {
+            id,
+            session: "hecate".into(),
+        };
+        assert!(login.handle(launch(1), &s).is_empty());
+        login.handle(start(2, "expired"), &s);
+        login.handle(answer(2, "right"), &s);
+        login.handle(Up::Cancel { id: 2 }, &s);
+        assert!(login.handle(launch(2), &s).is_empty());
+        assert!(!types(&seen).iter().any(|t| t == "start_session"));
+    }
 }

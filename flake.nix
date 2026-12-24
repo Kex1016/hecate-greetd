@@ -45,6 +45,8 @@
       checks = forAllSystems (
         pkgs: system: {
           inherit (self.packages.${system}) hecate-greetd;
+          # Logging in through greetd and PAM: wrong, right and expired passwords, typed names.
+          vm-login = import ./nix/tests/login.nix { inherit self pkgs; };
           # The module evaluates and its compositor config validates.
           module =
             (lib.nixosSystem {
