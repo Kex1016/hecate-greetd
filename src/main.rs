@@ -1,5 +1,6 @@
 //! hecate-greetd: a greetd greeter that is hecate's own lock screen.
 
+mod access;
 mod export;
 mod greetd;
 mod greeter;
@@ -23,7 +24,7 @@ hecate-greetd: greetd greeter for hecate, the haiiro login screen (hecate-shell 
 Usage:
   hecate-greetd session [-- <hecate args>]   greetd's default_session command (as the greeter)
   hecate-greetd ui                           the login screen, autostarted by the greeter's hecate
-  hecate-greetd sync [--json]                share your keyboard, displays and avatar with the login screen (your shell runs it)
+  hecate-greetd sync [--json]                share your keyboard, displays, name and avatar with the login screen (your shell runs it)
   hecate-greetd preview                      show the login screen in your session
   hecate-greetd users | sessions             print who and what the login screen offers, as JSON
 ";

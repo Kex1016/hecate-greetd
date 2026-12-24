@@ -41,7 +41,13 @@ let
           ]
         ];
         # Nothing to launch from the login screen: no terminal, launcher or window binds.
+        # Only the screen zoom's keys, the same as in a session.
         default_binds = false;
+        binds = lib.mapAttrs (_: action: {
+          inherit action;
+          allow_when_locked = true;
+          allow_when_inhibited = true;
+        }) zoomKeys;
         xwayland.enable = false;
         general.background_color = "#191724";
         blur.enable = false;
@@ -64,6 +70,15 @@ let
         # session's first frame carries on from.
         splash.enable = false;
       };
+
+  # As in hecate's default binds (crates/hecate/src/config/defaults.rs).
+  zoomKeys = {
+    "Mod+Alt+8" = "toggle_zoom";
+    "Mod+Alt+Equal" = "zoom_in";
+    "Mod+Alt+Minus" = "zoom_out";
+    "Mod+Alt+WheelScrollUp" = "zoom_in";
+    "Mod+Alt+WheelScrollDown" = "zoom_out";
+  };
 
   shellSettingsFile = (pkgs.formats.json { }).generate "hecate-greetd-shell.json" cfg.shellSettings;
 
@@ -191,9 +206,11 @@ in
       example = lib.literalExpression ''{ time.format = "h:mm AP"; }'';
       description = ''
         Settings of the shell for the login screen, as in a user's
-        `~/.config/illogical-impulse/config.json` (the native shell reads the same file). The login screen is the same for every
-        user, so nothing of theirs is read: what it shows (the clock's format, say) is set
-        here.
+        `~/.config/illogical-impulse/config.json` (the native shell reads the same file): what
+        it shows, the clock's format, say. Two are about the login screen itself:
+        `greeter.screenOff`, the seconds without input before the monitors go off (300, 0 for
+        never), which the user it opens on can set for themselves, and `greeter.listUsers`:
+        `false` offers nobody by name, whatever the users set.
       '';
     };
 
@@ -241,6 +258,14 @@ in
 
     services.greetd = {
       enable = true;
+      # greetd up to 0.10.3 refuses an expired password instead of asking for a new one.
+      package = lib.mkIf (lib.versionOlder pkgs.greetd.version "0.10.4") (
+        lib.mkDefault (
+          pkgs.greetd.overrideAttrs (old: {
+            patches = old.patches or [ ] ++ [ ./greetd-expired-password.patch ];
+          })
+        )
+      );
       settings = {
         default_session = {
           command = "${session}";
@@ -340,7 +365,8 @@ in
     fonts.fontconfig.confPackages = cfg.fonts;
 
     # Unlock the keyring with the login password, as the shell's lock screen does.
-    security.pam.services.greetd.enableGnomeKeyring = lib.mkDefault true;
+    # greetd's own stack only includes this one.
+    security.pam.services.login.enableGnomeKeyring = lib.mkDefault true;
     hardware.graphics.enable = lib.mkDefault true;
     # Power off, reboot and suspend from the login screen.
     security.polkit.enable = lib.mkDefault true;

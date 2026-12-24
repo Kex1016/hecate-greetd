@@ -14,6 +14,7 @@ use std::sync::mpsc::Sender;
 
 use serde::{Deserialize, Serialize};
 
+use crate::access::Access;
 use crate::sys;
 
 /// The fd the login screen finds its end on.
@@ -48,6 +49,8 @@ pub enum Up {
         id: u64,
         session: String,
     },
+    /// The accessibility list was changed: all of it, as it should be now.
+    Access(Access),
 }
 
 impl Drop for Up {
@@ -66,6 +69,7 @@ impl std::fmt::Debug for Up {
             Up::Answer { id, .. } => write!(f, "answer({id}, ..)"),
             Up::Cancel { id } => write!(f, "cancel({id})"),
             Up::Launch { id, session } => write!(f, "launch({id}, {session})"),
+            Up::Access(access) => write!(f, "{access:?}"),
         }
     }
 }
@@ -75,6 +79,8 @@ impl std::fmt::Debug for Up {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Down {
     Choices(Choices),
+    /// What the accessibility list says now (another user was picked).
+    Access(Access),
     Prompt {
         id: u64,
         text: String,
@@ -105,17 +111,24 @@ pub enum Down {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Choices {
+    /// Who the screen offers; nobody when it doesn't list users.
     pub users: Vec<UserChoice>,
+    /// Whether it lists users. Off, every login starts at a typed name.
+    pub list_users: bool,
     pub sessions: Vec<SessionChoice>,
     pub user: Option<String>,
     pub session: Option<String>,
     pub last_sessions: BTreeMap<String, String>,
+    pub access: Access,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct UserChoice {
     pub name: String,
     pub display_name: String,
+    /// The directory their picture is in, as `.face`: a copy of the greeter's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
