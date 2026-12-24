@@ -12,11 +12,12 @@
 //! out. What comes out is written back as TOML hecate reads.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::sys;
 
 /// A state file is a few kilobytes; this is far more than a real one needs.
 pub const MAX: u64 = 256 << 10;
@@ -193,11 +194,8 @@ impl StateFile {
 
 /// Reads a state file the careful way: a plain file (no symlink), at most [`MAX`] bytes.
 pub fn read(path: &Path) -> Option<StateFile> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX {
-        return None;
-    }
-    StateFile::parse(&fs::read_to_string(path).ok()?)
+    let (_, data) = sys::read_limited(path, MAX)?;
+    StateFile::parse(std::str::from_utf8(&data).ok()?)
 }
 
 /// Where the user's hecate keeps the file: `output_state.path` from its config (`~/`
@@ -220,6 +218,7 @@ pub fn user_path(config: Option<&Value>, home: &Path, state_home: &Path) -> Opti
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     const FILE_TEXT: &str = r#"# hecate's output profiles
 version = 1
@@ -328,5 +327,39 @@ monitors = []
         );
         let off = json!({ "output_state": { "enable": false } });
         assert_eq!(user_path(Some(&off), home, state), None);
+    }
+
+    /// The file is the user's to swap at any moment: whatever was checked is what is read.
+    #[test]
+    fn a_file_swapped_while_it_is_read_is_never_followed() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("hg-outputs-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (path, other) = (dir.join("outputs.toml"), dir.join("not-theirs.toml"));
+        fs::write(&other, "[[profile]]\nmonitors = [\"secret\"]\n").unwrap();
+        fs::write(&path, "[[profile]]\nmonitors = [\"mine\"]\n").unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let next = dir.join("next");
+                while !stop.load(Ordering::Relaxed) {
+                    symlink(&other, &next).unwrap();
+                    fs::rename(&next, &path).unwrap();
+                    fs::write(&next, "[[profile]]\nmonitors = [\"mine\"]\n").unwrap();
+                    fs::rename(&next, &path).unwrap();
+                }
+            });
+            let mut stolen = 0;
+            for _ in 0..20_000 {
+                if read(&path).is_some_and(|f| f.profiles[0].monitors == ["secret"]) {
+                    stolen += 1;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(stolen, 0);
+        });
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

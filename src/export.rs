@@ -41,7 +41,8 @@ use crate::sys::{self, Passwd};
 pub const COMPOSITOR_KEYS_DISPLAYS: &[&str] = &["outputs"];
 pub const COMPOSITOR_KEYS_INPUT: &[&str] = &["keyboard", "input", "cursor"];
 
-const MAX_SMALL: u64 = 4 << 20;
+/// Also the largest avatar the login screen loads.
+pub const MAX_SMALL: u64 = 4 << 20;
 /// A few kilobytes per monitor; anything bigger isn't hecate's.
 const MAX_BLOBS: u64 = 1 << 20;
 
@@ -84,7 +85,8 @@ pub fn output_profiles(snap: &Path) -> Option<outputs::StateFile> {
     outputs::read(&snap.join(outputs::FILE))
 }
 
-/// The avatar in a snapshot, as a path the greeter can load.
+/// The avatar in a snapshot. The file is the user's to swap at any time: the login screen gets a
+/// copy ([`crate::sessions::copy_avatars`]), never this path.
 pub fn avatar(snap: &Path) -> Option<PathBuf> {
     [".face", ".face.icon"]
         .iter()
@@ -123,12 +125,13 @@ fn blobs_in(dir: &Path, uid: u32) -> Option<Value> {
     if !sys::is_owned_dir(dir, uid) {
         return None;
     }
-    let path = dir.join("blobs.json");
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.uid() != uid {
+    let (meta, data) = sys::read_limited(&dir.join("blobs.json"), MAX_BLOBS)?;
+    if meta.uid() != uid {
         return None;
     }
-    sys::read_json_limited(&path, MAX_BLOBS).filter(|v| v["outputs"].is_array())
+    serde_json::from_slice(&data)
+        .ok()
+        .filter(|v: &Value| v["outputs"].is_array())
 }
 
 // ---------------------------------------------------------------------------------------------
