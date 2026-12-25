@@ -23,11 +23,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1798183754,
-        "narHash": "sha256-jE5sG2BheBjRilcJQYnOHs8B3AAW5GpMmQyZ96V/agA=",
+        "lastModified": 1798196449,
+        "narHash": "sha256-0D2WxUTxCHXwUngbHj2hm30DV86uTCzRzOW7o0eEJFg=",
         "owner": "Kex1016",
         "repo": "hecate",
-        "rev": "cb0ec807c8215be032e53184ccb2d1d47a729e47",
+        "rev": "a90ba560eaed210808f50fb2ce381b0d6d129e61",
         "type": "github"
       },
       "original": {
